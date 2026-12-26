@@ -42,6 +42,7 @@
     WHISPER_POLISH_THREADS - число потоков ЦП для llama.cpp (по умолчанию все)
 """
 import json
+import logging
 import os
 import re
 import tempfile
@@ -131,6 +132,28 @@ async def lifespan(app: FastAPI):
     model = None
     pipeline = None
 
+
+class _HealthyAccessFilter(logging.Filter):
+    """Убирает из access-лога uvicorn успешные проверки /health.
+
+    Docker-HEALTHCHECK долбит их каждые 30 секунд, и в логах контейнера
+    копятся одинаковые 200-строки, заглушая всё остальное. Фильтр
+    отбрасывает только успешные (2xx) запросы к пути, оканчивающемуся
+    на /health; всё прочее (включая 404 и другие эндпоинты) проходит.
+    """
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        # uvicorn логирует как '%s - "%s %s HTTP/%s" %d':
+        # args = (client, method, path, http_version, status)
+        if isinstance(args, tuple) and len(args) >= 5:
+            path, status = args[2], args[4]
+            if isinstance(status, int) and 200 <= status < 300 \
+                    and str(path).endswith("/health"):
+                return False
+        return True
+
+
+logging.getLogger("uvicorn.access").addFilter(_HealthyAccessFilter())
 
 app = FastAPI(title="Whisper mini-server", lifespan=lifespan)
 
