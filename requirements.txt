@@ -1,0 +1,10 @@
+fastapi
+uvicorn
+faster-whisper
+python-multipart
+av==18.1.1
+# Вторая модель для постобработки текста (эндпоинт /polish). На Linux ставится
+# из PyPI без проблем; на Windows/Python 3.12 готового wheel в PyPI нет -
+# ставьте wheel с GitHub-релизов (команда в README).
+llama-cpp-python
+huggingface_hub

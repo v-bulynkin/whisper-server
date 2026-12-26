@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+*.pid
+*.log
+test-*.wav
+models/
+README.md
+Dockerfile
+docker-compose.yml
+.dockerignore

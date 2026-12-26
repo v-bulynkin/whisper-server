@@ -1,0 +1,21 @@
+services:
+  whisper:
+    build: .
+    image: whisper-server
+    container_name: whisper-server
+    ports:
+      - "8000:8000"          # хост:контейнер; поменяйте "8001:8000", если 8000 занят
+    environment:
+      BASE_PATH: ""           # URL-суффикс, напр. "/whisper" - интерфейс на http://host:8000/whisper/
+      WHISPER_MODEL: small    # tiny / base / small / medium / large-v3
+      WHISPER_DEVICE: cpu
+      WHISPER_COMPUTE: int8
+      WHISPER_BATCH_SIZE: auto  # auto = потоки ЦП // 4; можно число или off
+      WHISPER_POLISH: "true"       # вычитка ошибок второй моделью; false - выключить
+      WHISPER_PARAGRAPHS: "true"   # разбивка на абзацы; false - сплошной текст
+    volumes:
+      - models:/models        # кэш моделей HF: переживает пересборку контейнера
+    restart: unless-stopped
+
+volumes:
+  models:

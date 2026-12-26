@@ -1,0 +1,484 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Расшифровка аудио - Whisper</title>
+<style>
+  :root { --bg:#0f1115; --panel:#171a21; --border:#2a2f3a; --text:#e6e8ec; --muted:#8b93a3; --accent:#6ea8fe; --err:#f85149; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif; }
+  main { max-width:860px; margin:0 auto; padding:24px 16px 64px; }
+  h1 { font-size:20px; font-weight:600; margin:8px 0 20px; }
+  .badge { display:inline-block; margin-left:8px; padding:2px 8px; font-size:12px; color:var(--muted); border:1px solid var(--border); border-radius:999px; vertical-align:middle; }
+  #drop { border:2px dashed var(--border); border-radius:12px; background:var(--panel); padding:36px 20px; text-align:center; cursor:pointer; transition:border-color .15s, background .15s; }
+  #drop.over { border-color:var(--accent); background:#1b2333; }
+  #drop small { color:var(--muted); }
+  #status { margin:14px 2px 6px; color:var(--muted); min-height:22px; }
+  #opts { margin-top:12px; color:var(--muted); font-size:13px; }
+  #opts summary { cursor:pointer; user-select:none; width:fit-content; }
+  #opts summary:hover { color:var(--text); }
+  #opts .opt { margin-top:10px; padding:10px 12px; background:var(--panel); border:1px solid var(--border); border-radius:10px; transition:opacity .15s; }
+  #opts .opt.dim { opacity:.45; }
+  #opts .opt label { display:flex; gap:8px; align-items:center; cursor:pointer; color:var(--text); font-size:14px; }
+  #opts .opt p { margin:6px 0 0; font-size:12.5px; max-width:78ch; }
+  #opts input[type=number], #opts input[type=text] { width:90px; background:var(--bg); color:var(--text); border:1px solid var(--border); border-radius:6px; padding:4px 8px; font:inherit; }
+  #opts input[type=checkbox] { accent-color:var(--accent); width:15px; height:15px; }
+  #progress-wrap { height:8px; background:var(--panel); border:1px solid var(--border); border-radius:999px; overflow:hidden; }
+  #progress { height:100%; width:0%; background:linear-gradient(90deg,#3b82f6,#8b5cf6); transition:width .2s; }
+  #segments { margin-top:14px; max-height:45vh; overflow-y:auto; border:1px solid var(--border); border-radius:10px; background:var(--panel); padding:10px 12px; }
+  #segments:empty { display:none; }
+  .seg { padding:3px 6px; border-radius:6px; }
+  .seg.latest { background:#20263a; outline:1px solid #31406b; }
+  .seg .ts { color:var(--accent); font:12.5px/1.4 ui-monospace,Consolas,monospace; margin-right:8px; }
+  .seg .tx { white-space:pre-wrap; }
+  #error { margin-top:12px; padding:10px 12px; border:1px solid var(--err); border-radius:8px; color:#ffb3ad; background:#2a1516; white-space:pre-wrap; }
+  #result-wrap { margin-top:16px; }
+  textarea { width:100%; min-height:140px; background:var(--panel); color:var(--text); border:1px solid var(--border); border-radius:10px; padding:12px; font:14px/1.5 ui-monospace,Consolas,monospace; resize:vertical; }
+  .buttons { margin-top:10px; display:flex; gap:8px; flex-wrap:wrap; }
+  button { background:#232a3b; color:var(--text); border:1px solid var(--border); border-radius:8px; padding:8px 14px; font-size:14px; cursor:pointer; }
+  button:hover { border-color:var(--accent); }
+  button.danger:hover { border-color:var(--err); color:#ffb3ad; }
+  footer { margin-top:28px; color:var(--muted); font-size:12.5px; }
+  code { color:var(--accent); }
+</style>
+</head>
+<body>
+<main>
+  <h1>Расшифровка аудио <span class="badge" id="model-badge">подключение...</span></h1>
+  <div id="drop">
+    <div><strong>Перетащите аудиофайл сюда</strong> или нажмите, чтобы выбрать</div>
+    <small>wav, mp3, ogg/opus, flac, m4a, webm, mp4, amr - любой формат, который понимает FFmpeg</small>
+  </div>
+  <input type="file" id="file" hidden>
+  <details id="opts">
+    <summary>Детальные настройки (обычно трогать не нужно)</summary>
+    <div class="opt">
+      <label><input type="checkbox" id="opt-vad" checked> <strong>Разбивать запись по паузам</strong></label>
+      <p>Программа сама находит в записи паузы, убирает тишину и делит её на
+      отрезки. Включено по умолчанию и подходит почти всегда; выключать смысла
+      нет - тогда модель начнёт обрабатывать запись целиком, включая тишину.</p>
+    </div>
+    <div class="opt">
+      <label><strong>Длина паузы, после которой начинается новый отрезок, мс:</strong>
+      <input type="number" id="opt-min-silence" value="2000" min="0" step="500"></label>
+      <p>Пауза длиннее этого значения становится границей отрезка. 2000 мс
+      подходит для обычной разговорной речи. Для стихов и выразительного чтения,
+      где паузы короткие, но частые, это значение может быть маловато - текст
+      начнёт дробиться на слова; тогда попробуйте увеличить (4000-6000).</p>
+    </div>
+    <div class="opt">
+      <label><input type="checkbox" id="opt-short-lines" checked> <strong>Короткие строки в субтитрах (.srt)</strong></label>
+      <p>Модель выдаёт один отрезок на ~30 секунд записи - в .srt получается
+      длинная строка на пол-экрана. С этой галочкой файл субтитров собирается
+      из таймстемпов отдельных слов: строки рвутся на концах предложений, а
+      слишком длинные - по достижении длины в ~2 строки. На скорость
+      распознавания влияет слабо.</p>
+    </div>
+    <div class="opt">
+      <label><strong>Параллельно фрагментов (batch_size):</strong>
+      <input type="text" id="opt-batch" value="auto" size="6"></label>
+      <p>Сколько 30-секундных фрагментов записи обрабатывать одновременно.
+      На CPU это даёт примерно двукратное ускорение. Значение <code>auto</code>
+      подбирает его по числу потоков процессора (потоки // 4); можно ввести
+      своё число или <code>1</code>, чтобы выключить.</p>
+    </div>
+    <div class="opt">
+      <label><input type="checkbox" id="opt-cond-prev" checked> <strong>Учитывать предыдущий текст</strong></label>
+      <p>Модель использует уже распознанное как подсказку для следующего - так
+      текст получается связнее. Но на очень длинных записях такие подсказки
+      начинают копить ошибки, и к концу файла расшифровка может начать
+      рассыпаться на отдельные слова. Если так происходит - снимите галочку.
+      В режиме батчинга (выше) этот параметр не действует: окна декодируются
+      независимо друг от друга.</p>
+    </div>
+  </details>
+  <div id="status"></div>
+  <div id="progress-wrap"><div id="progress"></div></div>
+  <div id="segments"></div>
+  <div id="error" hidden></div>
+  <div id="result-wrap" hidden>
+    <textarea id="result" readonly spellcheck="false"></textarea>
+    <div class="buttons">
+      <button id="btn-polish" hidden title="Исправить явные ошибки распознавания второй моделью и разбить текст на абзацы по смыслу">Вычитать и разбить на абзацы</button>
+      <button id="btn-copy">Копировать текст</button>
+      <button id="btn-txt">Скачать .txt</button>
+      <button id="btn-srt">Скачать .srt</button>
+    </div>
+  </div>
+  <div class="buttons">
+    <button id="btn-cancel" class="danger" hidden>Отменить распознавание</button>
+  </div>
+  <footer>
+    Эндпоинты API: <code>POST __BASE_PATH__/transcribe</code> (JSON), <code>POST __BASE_PATH__/stream</code> (NDJSON-поток сегментов с таймкодами), <code>POST __BASE_PATH__/v1/audio/transcriptions</code> (OpenAI-совместимый), <code>GET __BASE_PATH__/config</code> (значения по умолчанию дробления на отрезки и batch_size).
+  </footer>
+</main>
+<script>
+"use strict";
+// __BASE_PATH__ сервер заменяет на URL-суффикс (переменная BASE_PATH) при
+// отдаче страницы: пусто - пути без префикса, "/whisper" - все запросы
+// уходят на /whisper/... Поэтому все fetch строятся как BASE + "/путь".
+const BASE = "__BASE_PATH__";
+const $ = id => document.getElementById(id);
+const drop = $("drop"), fileInput = $("file"), segmentsEl = $("segments"),
+      progressEl = $("progress"), statusEl = $("status"), errorEl = $("error"),
+      resultEl = $("result"), resultWrap = $("result-wrap"), cancelBtn = $("btn-cancel");
+
+let controller = null, polishCtrl = null, currentName = "audio", segments = [], allWords = [],
+    shortMode = false, liveCur = null;
+
+// Собирает из пословных таймстемпов короткие субтитные строки: новая строка
+// начинается после [.!?…] и при превышении maxChars. Так строки получаются
+// читабельной длины (стандарт для субтитров - до ~2 строк по 40 знаков).
+const MAX_CHARS = 84, MIN_CHARS = 20;
+// Токенизатор рвёт составные слова на части: «из» + «-за», «F» + «-35»,
+// «1930» + «-м». Токен, начинающийся с дефиса и имеющий продолжение,
+// - хвост составного слова: клеим к предыдущему без пробела. Одиночный
+// дефис («-» как пунктуация) не трогаем - вокруг него пробел как обычно.
+function joinWord(prev, t) {
+  return /^[-‐‑‒–—―−]\S/.test(t) ? prev + t : prev + " " + t;
+}
+function cuesFromWords(words) {
+  const cues = [];
+  let cur = null;
+  const push = () => { if (cur && cur.text.trim()) cues.push(cur); cur = null; };
+  for (const w of words) {
+    const t = (w.word || "").trim();
+    if (!t) continue;
+    if (!cur) {
+      cur = { start: w.start, end: w.end, text: t };
+    } else if (joinWord(cur.text, t).length > MAX_CHARS) {
+      push();
+      cur = { start: w.start, end: w.end, text: t };
+    } else {
+      cur.text = joinWord(cur.text, t);
+      cur.end = w.end;
+    }
+    if (/[.!?…]["'»]?\s*$/.test(t) && cur.text.trim().length >= MIN_CHARS) push();
+  }
+  push();
+  return cues;
+}
+
+// WYSIWYG: при включённой галочке «Короткие строки» живой список показывает не
+// сырые сегменты модели, а те же сгруппированные строки, что уедут в .srt.
+// Состояние группировки сохраняется между сегментами: последняя строка
+// «открыта» - в неё добавляются слова по мере поступления, когда она
+// закрывается, начинается новая.
+function cueRow(cue) {
+  const div = document.createElement("div");
+  div.className = "seg latest";
+  cue.tsEl = document.createElement("span");
+  cue.tsEl.className = "ts";
+  cue.txEl = document.createElement("span");
+  cue.txEl.className = "tx";
+  div.append(cue.tsEl, cue.txEl);
+  const prev = segmentsEl.querySelector(".seg.latest");
+  if (prev) prev.classList.remove("latest");
+  segmentsEl.append(div);
+  cue.el = div;
+  updateCueRow(cue);
+  segmentsEl.scrollTop = segmentsEl.scrollHeight;
+}
+function updateCueRow(cue) {
+  cue.tsEl.textContent = `[${fmt(cue.start)} → ${fmt(cue.end)}]`;
+  cue.txEl.textContent = cue.text;
+}
+function feedWordsLive(words) {
+  for (const w of words) {
+    const t = (w.word || "").trim();
+    if (!t) continue;
+    if (!liveCur) {
+      liveCur = { start: w.start, end: w.end, text: t };
+      cueRow(liveCur);
+    } else if (joinWord(liveCur.text, t).length > MAX_CHARS) {
+      liveCur = { start: w.start, end: w.end, text: t };
+      cueRow(liveCur);
+    } else {
+      liveCur.text = joinWord(liveCur.text, t);
+      liveCur.end = w.end;
+      updateCueRow(liveCur);
+    }
+    if (liveCur && /[.!?…]["'»]?\s*$/.test(t) && liveCur.text.trim().length >= MIN_CHARS) liveCur = null;
+  }
+}
+
+// Не даём браузеру уйти на файл, если бросили его мимо зоны загрузки
+window.addEventListener("dragover", e => e.preventDefault());
+window.addEventListener("drop", e => e.preventDefault());
+
+fetch(BASE + "/health").then(r => r.json())
+  .then(d => { $("model-badge").textContent = "модель: " + d.model; })
+  .catch(() => { $("model-badge").textContent = "сервер недоступен"; });
+
+// Затенение созависимых опций: «длина паузы» имеет смысл только при
+// включённой разбивке по паузам (VAD), а «учитывать предыдущий текст» -
+// только когда батчинг выключен (в батчинговом пути окна декодируются
+// независимо, и подсказка предыдущим текстом не подаётся).
+let autoBatch = Math.max(1, Math.floor((navigator.hardwareConcurrency || 4) / 4));
+function batchOn() {
+  const b = $("opt-batch").value.trim().toLowerCase();
+  if (b === "" || b === "auto") return autoBatch > 1;
+  if (b === "off" || b === "none" || b === "0") return false;
+  const n = parseInt(b, 10);
+  return isNaN(n) ? true : n > 1;
+}
+function syncDeps() {
+  const vadOn = $("opt-vad").checked;
+  const minSil = $("opt-min-silence");
+  minSil.disabled = !vadOn;
+  minSil.closest(".opt").classList.toggle("dim", !vadOn);
+  const cp = $("opt-cond-prev");
+  cp.disabled = batchOn();
+  cp.closest(".opt").classList.toggle("dim", batchOn());
+}
+$("opt-vad").addEventListener("change", syncDeps);
+$("opt-batch").addEventListener("input", syncDeps);
+syncDeps();
+
+// Галочки получают значения по умолчанию с сервера (см. /config); если
+// сервер недоступен, остаются те, что захардкожены в HTML.
+fetch(BASE + "/config").then(r => r.json()).then(d => {
+  $("opt-vad").checked = !!d.vad;
+  $("opt-min-silence").value = d.min_silence_ms;
+  $("opt-cond-prev").checked = !!d.cond_prev;
+  $("opt-batch").value = d.batch_size_env || d.batch_size;
+  $("opt-short-lines").checked = !!d.short_lines;
+  autoBatch = Math.max(1, Math.floor((d.cpu_count || 4) / 4));
+  syncDeps();
+  // Кнопка постобработки видна, если на сервере включена вычитка моделью
+  // или разбивка на абзацы (или и то, и другое).
+  $("btn-polish").hidden = !(d.polish || d.paragraphs);
+  if (d.polish && d.polish_model) { $("btn-polish").title = "Вычитка ошибок моделью: " + d.polish_model; }
+  else if (d.paragraphs) { $("btn-polish").title = "Разбивка текста на абзацы"; }
+}).catch(() => {});
+
+// Постобработка расшифровки: вычитку ошибок выполняет вторая, небольшая LLM,
+// абзацы по смыслу добавляет эвристика на сервере. Ответ приходит NDJSON-потоком;
+// textarea заменяется
+// отполированным текстом по мере поступления фрагментов (WYSIWYG: то, что
+// видно в textarea, и уедет в .txt).
+async function polishText() {
+  const raw = resultEl.value;
+  if (!raw.trim()) return;
+  const btn = $("btn-polish");
+  btn.disabled = true;
+  cancelBtn.hidden = false;
+  cancelBtn.textContent = "Отменить вычитку";
+  polishCtrl = new AbortController();
+  statusEl.textContent = "Вычитка текста...";
+  const parts = [];
+  let total = 0;
+  try {
+    const resp = await fetch(BASE + "/polish", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: raw }),
+      signal: polishCtrl.signal,
+    });
+    if (!resp.ok || !resp.body) {
+      showError("HTTP " + resp.status + ": " + (await resp.text()).slice(0, 300));
+      return;
+    }
+    const reader = resp.body.getReader(), dec = new TextDecoder();
+    let buf = "";
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let i;
+      while ((i = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, i).trim();
+        buf = buf.slice(i + 1);
+        if (!line) continue;
+        let msg;
+        try { msg = JSON.parse(line); } catch (e) { continue; }
+        if (msg.type === "info") {
+          total = msg.chunks || 0;
+        } else if (msg.type === "chunk") {
+          // Куски - это непрерывные части одного текста: склеиваем пробелом.
+          // Абзацы считаются на сервере глобально и приходят в сообщении final.
+          parts.push((msg.text || "").trim());
+          resultEl.value = parts.join(" ");
+          statusEl.textContent = total > 1
+            ? `Вычитка: фрагмент ${parts.length} из ${total}...`
+            : "Вычитка текста...";
+        } else if (msg.type === "final") {
+          // Готовый текст с абзацами: заменяет textarea целиком (WYSIWYG).
+          parts.length = 0;
+          parts.push(msg.text || "");
+          resultEl.value = msg.text || "";
+          statusEl.textContent = "Готово";
+        } else if (msg.type === "error") {
+          showError(msg.detail);
+        } else if (msg.type === "done") {
+          if (statusEl.textContent === "Готово") return;
+          resultEl.value = parts.join(" ");
+          statusEl.textContent = `Вычитано: фрагментов ${parts.length}`;
+        }
+      }
+    }
+  } catch (err) {
+    if (err.name === "AbortError") statusEl.textContent = "Вычитка отменена";
+    else showError(String(err));
+  } finally {
+    btn.disabled = false;
+    cancelBtn.hidden = true;
+    polishCtrl = null;
+  }
+}
+
+["dragenter", "dragover"].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.add("over"); }));
+["dragleave", "drop"].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.remove("over"); }));
+drop.addEventListener("drop", e => { const f = e.dataTransfer.files[0]; if (f) start(f); });
+drop.addEventListener("click", () => fileInput.click());
+fileInput.addEventListener("change", () => { if (fileInput.files[0]) start(fileInput.files[0]); fileInput.value = ""; });
+cancelBtn.addEventListener("click", () => {
+  if (polishCtrl) { polishCtrl.abort(); polishCtrl = null; }
+  else if (controller) controller.abort();
+});
+$("btn-polish").addEventListener("click", polishText);
+
+$("btn-copy").addEventListener("click", () => navigator.clipboard.writeText(resultEl.value));
+$("btn-txt").addEventListener("click", () => download(currentName + ".txt", resultEl.value));
+$("btn-srt").addEventListener("click", () => {
+  const useShort = $("opt-short-lines").checked && allWords.length > 0;
+  download(currentName + ".srt", toSrt(useShort ? cuesFromWords(allWords) : segments));
+});
+
+function fmt(t) {
+  if (t == null || isNaN(t)) return "";
+  const m = Math.floor(t / 60), s = t - m * 60;
+  return m + ":" + (s < 10 ? "0" : "") + s.toFixed(1);
+}
+function fmtSrt(t) {
+  const ms = Math.max(0, Math.round(t * 1000));
+  const h = Math.floor(ms / 3600000), m = Math.floor(ms / 60000) % 60, s = Math.floor(ms / 1000) % 60;
+  return [h, m, s].map(x => String(x).padStart(2, "0")).join(":") + "," + String(ms % 1000).padStart(3, "0");
+}
+function toSrt(segs) {
+  return segs.map((s, i) => `${i + 1}\n${fmtSrt(s.start)} --> ${fmtSrt(s.end)}\n${s.text.trim()}\n`).join("\n");
+}
+function download(name, content) {
+  const url = URL.createObjectURL(new Blob([content], { type: "text/plain;charset=utf-8" }));
+  const a = Object.assign(document.createElement("a"), { href: url, download: name });
+  a.click();
+  URL.revokeObjectURL(url);
+}
+function showError(msg) { errorEl.hidden = false; errorEl.textContent = msg; }
+
+function resetUI(file) {
+  segments = [];
+  allWords = [];
+  liveCur = null;
+  segmentsEl.innerHTML = "";
+  resultEl.value = "";
+  errorEl.hidden = true;
+  resultWrap.hidden = true;
+  progressEl.style.width = "0%";
+  cancelBtn.hidden = false;
+  currentName = (file.name || "audio").replace(/\.[^.]+$/, "");
+  statusEl.textContent = `Файл: ${file.name} (${(file.size / 1048576).toFixed(2)} МБ)`;
+}
+
+function addSegment(seg) {
+  segments.push(seg);
+  const div = document.createElement("div");
+  div.className = "seg latest";
+  const ts = document.createElement("span");
+  ts.className = "ts";
+  ts.textContent = `[${fmt(seg.start)} → ${fmt(seg.end)}]`;
+  const tx = document.createElement("span");
+  tx.className = "tx";
+  tx.textContent = seg.text;
+  div.append(ts, tx);
+  const prev = segmentsEl.querySelector(".seg.latest");
+  if (prev) prev.classList.remove("latest");
+  segmentsEl.append(div);
+  segmentsEl.scrollTop = segmentsEl.scrollHeight;
+}
+
+function setProgress(done, total) {
+  if (total > 0) progressEl.style.width = Math.min(100, done / total * 100).toFixed(1) + "%";
+}
+
+async function start(file) {
+  resetUI(file);
+  shortMode = $("opt-short-lines").checked;
+  controller = new AbortController();
+  cancelBtn.textContent = "Отменить распознавание";
+  const t0 = performance.now();
+  const fd = new FormData();
+  fd.append("file", file);
+  const qs = new URLSearchParams({
+    vad: $("opt-vad").checked ? "true" : "false",
+    min_silence_ms: $("opt-min-silence").value || "2000",
+    cond_prev: $("opt-cond-prev").checked ? "true" : "false",
+    batch_size: $("opt-batch").value.trim() || "auto",
+    words: $("opt-short-lines").checked ? "true" : "false",
+  });
+  let resp;
+  try {
+    resp = await fetch(BASE + "/stream?" + qs, { method: "POST", body: fd, signal: controller.signal });
+  } catch (err) {
+    if (err.name !== "AbortError") showError("Сервер недоступен: " + err);
+    cancelBtn.hidden = true;
+    return;
+  }
+  if (!resp.ok || !resp.body) {
+    showError("HTTP " + resp.status + ": " + (await resp.text()).slice(0, 300));
+    cancelBtn.hidden = true;
+    return;
+  }
+  const reader = resp.body.getReader(), dec = new TextDecoder();
+  let buf = "", total = 0, ended = false;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let i;
+      while ((i = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, i).trim();
+        buf = buf.slice(i + 1);
+        if (!line) continue;
+        let msg;
+        try { msg = JSON.parse(line); } catch (e) { continue; }
+        if (msg.type === "info") {
+          total = msg.duration || 0;
+          statusEl.textContent += ` | язык: ${msg.language} (уверенность ${(msg.language_probability ?? 0).toFixed(2)})`;
+        } else if (msg.type === "segment") {
+          if (shortMode && msg.words) {
+            segments.push(msg);
+            allWords.push(...msg.words);
+            feedWordsLive(msg.words);
+          } else {
+            addSegment(msg);
+            if (msg.words) allWords.push(...msg.words);
+          }
+          setProgress(msg.end, total);
+          statusEl.textContent = statusEl.textContent.split(" | ")[0]
+            + ` | распознано ${fmt(msg.end)} из ${fmt(total)}`;
+        } else if (msg.type === "error") {
+          showError(msg.detail);
+        } else if (msg.type === "done") {
+          ended = true;
+          progressEl.style.width = "100%";
+          const wall = (performance.now() - t0) / 1000;
+          const shown = shortMode ? segmentsEl.childElementCount : segments.length;
+          statusEl.textContent = `Готово: ${shortMode ? "строк" : "сегментов"} ${shown}, аудио ${total.toFixed(1)} с, заняло ${wall.toFixed(1)} с`
+            + (total > 0 ? ` (RTF ${(wall / total).toFixed(2)})` : "");
+          resultEl.value = segments.map(s => s.text.trim()).join(" ");
+          resultWrap.hidden = false;
+        }
+      }
+    }
+  } catch (err) {
+    if (err.name === "AbortError") statusEl.textContent = "Отменено пользователем";
+    else showError(String(err));
+  }
+  cancelBtn.hidden = true;
+}
+</script>
+</body>
+</html>
