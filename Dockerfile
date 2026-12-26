@@ -1,7 +1,20 @@
+# ----------Stage 1: сборка Python-зависимостей----------
+# llama-cpp-python в PyPI приезжает как исходники и компилируется из них,
+# поэтому строителю нужен компилятор. В multi-stage-сборке он остаётся
+# только в слое-строителе и в финальный образ не попадает вовсе.
+FROM python:3.12-slim AS builder
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends build-essential \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY requirements.txt /tmp/requirements.txt
+RUN pip install --no-cache-dir --prefix=/install -r /tmp/requirements.txt
+
+# ----------Stage 2: рантайм----------
 FROM python:3.12-slim
 
 ENV PYTHONUNBUFFERED=1 \
-    PIP_NO_CACHE_DIR=1 \
     HF_HOME=/models \
     WHISPER_MODEL=small \
     WHISPER_DEVICE=cpu \
@@ -9,10 +22,10 @@ ENV PYTHONUNBUFFERED=1 \
 
 WORKDIR /app
 
-# Сначала только зависимости - слой с pip кэшируется и не
+# Только собранные пакеты из stage-строителя: ни компилятора, ни apt-кэша
+# в финальном образе нет. Слой с зависимостями кэшируется и не
 # пересобирается при каждой правке кода.
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+COPY --from=builder /install /usr/local
 
 COPY server.py .
 COPY static/ static/
