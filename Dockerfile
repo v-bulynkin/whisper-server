@@ -14,6 +14,13 @@ RUN pip install --no-cache-dir --prefix=/install -r /tmp/requirements.txt
 # ----------Stage 2: рантайм----------
 FROM python:3.12-slim
 
+# libgomp1 - OpenMP runtime: скомпилированный в stage-строителе libllama.so
+# (llama-cpp-python) слинкован с libgomp, а в slim-базе его нет - без этого
+# пакета /polish падает с "libgomp.so.1: cannot open shared object file".
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libgomp1 \
+    && rm -rf /var/lib/apt/lists/*
+
 ENV PYTHONUNBUFFERED=1 \
     HF_HOME=/models \
     WHISPER_MODEL=small \
