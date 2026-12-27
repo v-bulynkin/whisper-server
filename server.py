@@ -9,6 +9,11 @@
                       http://host:8000/whisper/, а API на /whisper/transcribe
                       и т. д.). По умолчанию пусто - пути без префикса.
     WHISPER_MODEL   - tiny | base | small | medium | large-v3 (по умолчанию small)
+    WHISPER_LANGUAGE - язык, зафиксированный для всего файла (ru, en, ...).
+                          По умолчанию пусто: язык определяется моделью сама
+                          (по первым 30 секундам записи). Если задан - детекция
+                          не запускается вовсе; любой запрос может переопределить
+                          язык query-параметром language.
     WHISPER_DEVICE  - cpu | cuda
     WHISPER_COMPUTE - int8 (для CPU) | float16 (для GPU)
     WHISPER_BATCH_SIZE - авто-режим или число: сколько 30-секундных фрагментов
@@ -47,6 +52,7 @@ import os
 import re
 import tempfile
 import threading
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional
@@ -80,6 +86,11 @@ def _env_bool(name: str, default: bool) -> bool:
 # Значения по умолчанию дробления на сегменты. Переопределяются переменными
 # окружения при запуске; веб-интерфейс берёт их же из /config при загрузке
 # страницы, а любой клиент может подставить свои в query-параметрах запроса.
+# Язык по умолчанию: пусто = определить автоматически (по первым 30 секундам).
+# Если задан (например WHISPER_LANGUAGE=ru), детекция языка не запускается -
+# это надёжнее для близких языков (русский/украинский), где детектор путается.
+LANGUAGE_DEFAULT = os.getenv("WHISPER_LANGUAGE", "").strip().lower() or None
+
 VAD_DEFAULT = _env_bool("WHISPER_VAD", True)
 MIN_SILENCE_MS_DEFAULT = max(0, int(os.getenv("WHISPER_MIN_SILENCE_MS", "2000")))
 COND_PREV_DEFAULT = _env_bool("WHISPER_COND_PREV", True)
@@ -124,7 +135,23 @@ pipeline: Optional[BatchedInferencePipeline] = None
 async def lifespan(app: FastAPI):
     global model, pipeline
     # Модель грузится один раз при старте сервера, а не на каждый запрос.
-    model = WhisperModel(MODEL_SIZE, device=DEVICE, compute_type=COMPUTE_TYPE)
+    repo = _whisper_repo_id()
+    cached = repo is not None and _hf_cached(repo, "model.bin")
+    if repo and not cached:
+        log.info("Модель Whisper %r не найдена в локальном кэше - "
+                 "начинается скачивание с Hugging Face (%s), это может "
+                 "занять несколько минут...", MODEL_SIZE, repo)
+    elif cached:
+        log.info("Используется кэшированная модель Whisper %r", MODEL_SIZE)
+    t0 = time.time()
+    try:
+        model = WhisperModel(MODEL_SIZE, device=DEVICE, compute_type=COMPUTE_TYPE)
+    except Exception as e:
+        if repo and not cached:
+            log.error("Не удалось скачать/загрузить модель Whisper %r: %s",
+                      MODEL_SIZE, e)
+        raise
+    log.info("Модель Whisper %r загружена (%.1f с)", MODEL_SIZE, time.time() - t0)
     # Пайплайн батчинга - тонкая обёртка над той же моделью; если batch_size=1,
     # он просто не используется.
     pipeline = BatchedInferencePipeline(model)
@@ -155,6 +182,44 @@ class _HealthyAccessFilter(logging.Filter):
 
 logging.getLogger("uvicorn.access").addFilter(_HealthyAccessFilter())
 
+# Собственный логгер сервера: uvicorn настраивает логирование только для своих
+# logger'ов, поэтому этому добавляем вывод в stderr (в Docker-логах видно).
+log = logging.getLogger("whisper")
+if not log.handlers:
+    _h = logging.StreamHandler()
+    _h.setFormatter(logging.Formatter("%(asctime)s %(levelname)s: %(message)s",
+                                      datefmt="%Y-%m-%d %H:%M:%S"))
+    log.addHandler(_h)
+log.setLevel(logging.INFO)
+
+
+def _hf_cached(repo_id: str, filename: str) -> bool:
+    """Есть ли файл модели в локальном кэше Hugging Face."""
+    try:
+        from huggingface_hub import try_to_load_from_cache
+        return isinstance(try_to_load_from_cache(repo_id=repo_id, filename=filename), str)
+    except Exception:
+        return False
+
+
+def _whisper_repo_id() -> Optional[str]:
+    """Репозиторий Hugging Face для WHISPER_MODEL, если это известная модель.
+
+    faster-whisper сам сопоставляет короткие имена (tiny, small, turbo...) с
+    репозиториями; для произвольных строк с «/» считаем их идентификаторами
+    репозитория. Для локальных путей/неизвестных имён возвращаем None - тогда
+    проверку кэша пропускаем.
+    """
+    try:
+        from faster_whisper.utils import _MODELS
+        if MODEL_SIZE in _MODELS:
+            return _MODELS[MODEL_SIZE]
+    except Exception:
+        pass
+    if "/" in MODEL_SIZE and not os.path.exists(MODEL_SIZE):
+        return MODEL_SIZE
+    return None
+
 app = FastAPI(title="Whisper mini-server", lifespan=lifespan)
 
 
@@ -180,6 +245,18 @@ def _cleanup(path: str):
         os.unlink(path)
     except OSError:
         pass
+
+
+def _resolve_language(value: Optional[str]) -> Optional[str]:
+    """Язык запроса -> значение для faster-whisper.
+
+    None (параметр вообще не передан) - берётся дефолт из WHISPER_LANGUAGE;
+    пустая строка (в UI выбран «Авто») - явное автоопределение, даже если
+    WHISPER_LANGUAGE задан; иначе - указанный язык.
+    """
+    if value is None:
+        return LANGUAGE_DEFAULT
+    return value.strip().lower() or None
 
 
 def _resolve_batch_size(value) -> int:
@@ -234,6 +311,7 @@ def _word_list(seg) -> list:
 
 
 async def _transcribe(file: UploadFile, language: Optional[str], batch_size: int, words: bool, **model_kwargs) -> dict:
+    language = _resolve_language(language)
     if model is None:
         raise HTTPException(status_code=503, detail="model is not loaded")
     path = await _save_upload(file)
@@ -277,6 +355,7 @@ def get_config():
             "polish": POLISH_ENABLED,
             "paragraphs": PARAGRAPHS_ENABLED,
             "polish_model": POLISH_MODEL if POLISH_ENABLED else None,
+            "language": LANGUAGE_DEFAULT,
             "cpu_count": os.cpu_count()}
 
 
@@ -374,7 +453,18 @@ def _resolve_gguf() -> Path:
     except ImportError:
         raise HTTPException(status_code=503,
                             detail="не установлен huggingface_hub: pip install huggingface_hub")
-    return Path(hf_hub_download(repo_id=POLISH_MODEL, filename=POLISH_FILE))
+    if not _hf_cached(POLISH_MODEL, POLISH_FILE):
+        log.info("Модель для вычитки %s (%s) не найдена в локальном кэше - "
+                 "начинается скачивание с Hugging Face...", POLISH_MODEL, POLISH_FILE)
+    t0 = time.time()
+    try:
+        path = hf_hub_download(repo_id=POLISH_MODEL, filename=POLISH_FILE)
+    except Exception as e:
+        log.error("Не удалось скачать модель для вычитки %s: %s", POLISH_MODEL, e)
+        raise
+    log.info("Модель для вычитки %s скачана и загружена (%.1f с)",
+             POLISH_FILE, time.time() - t0)
+    return Path(path)
 
 
 def _get_llm():
@@ -556,6 +646,7 @@ async def stream(file: UploadFile = File(...), language: Optional[str] = None,
     готовности, затем done. Формат позволяет показывать прогресс в браузере."""
     if model is None:
         raise HTTPException(status_code=503, detail="model is not loaded")
+    language = _resolve_language(language)
     path = await _save_upload(file)
     bs = _resolve_batch_size(batch_size)
     model_kwargs = _model_params(vad, min_silence_ms, cond_prev, words)
