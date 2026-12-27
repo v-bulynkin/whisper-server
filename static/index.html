@@ -54,6 +54,20 @@
   <details id="opts">
     <summary>Детальные настройки (обычно трогать не нужно)</summary>
     <div class="opt">
+      <label><strong>Язык записи:</strong>
+      <select id="opt-language">
+        <option value="">Авто (определить по первым 30 секундам)</option>
+        <option value="ru">Русский</option>
+        <option value="uk">Українська</option>
+        <option value="be">Беларуская</option>
+        <option value="en">English</option>
+      </select></label>
+      <p>По умолчанию язык определяет сама модель - по первым 30 секундам
+      записи. Близкие языки она путает: русскую запись может принять за
+      украинскую. Если знаете язык записи - выберите его здесь, и детекция
+      не будет запускаться вовсе.</p>
+    </div>
+    <div class="opt">
       <label><input type="checkbox" id="opt-vad" checked> <strong>Разбивать запись по паузам</strong></label>
       <p>Программа сама находит в записи паузы, убирает тишину и делит её на
       отрезки. Включено по умолчанию и подходит почти всегда; выключать смысла
@@ -244,6 +258,7 @@ fetch(BASE + "/config").then(r => r.json()).then(d => {
   $("opt-cond-prev").checked = !!d.cond_prev;
   $("opt-batch").value = d.batch_size_env || d.batch_size;
   $("opt-short-lines").checked = !!d.short_lines;
+  $("opt-language").value = d.language || "";
   autoBatch = Math.max(1, Math.floor((d.cpu_count || 4) / 4));
   syncDeps();
   // Кнопка постобработки видна, если на сервере включена вычитка моделью
@@ -411,6 +426,7 @@ async function start(file) {
   const fd = new FormData();
   fd.append("file", file);
   const qs = new URLSearchParams({
+    language: $("opt-language").value,
     vad: $("opt-vad").checked ? "true" : "false",
     min_silence_ms: $("opt-min-silence").value || "2000",
     cond_prev: $("opt-cond-prev").checked ? "true" : "false",
