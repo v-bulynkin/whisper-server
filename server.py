@@ -380,6 +380,14 @@ def _make_hub_progress_class(state: _DownloadState):
             # но здесь мы гасим дубль на входе).
             pass
 
+        def set_transfer_postfix_str(self, *args, **kwargs):
+            # В агрегированном режиме xet-репортёр huggingface_hub 2.8.0
+            # вызывает этот метод на баре, но в самом tqdm его нет -
+            # без заглушки в логах печатается AttributeError (само
+            # скачивание не ломается, исключение глотает загрузчик).
+            # Бар у нас отключён (disable=True), поэтому no-op.
+            pass
+
         def refresh(self):
             pass
 
