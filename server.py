@@ -9,11 +9,11 @@
                       http://host:8000/whisper/, а API на /whisper/transcribe
                       и т. д.). По умолчанию пусто - пути без префикса.
     WHISPER_MODEL   - tiny | base | small | medium | large-v3 (по умолчанию small)
-    WHISPER_LANGUAGE - язык, зафиксированный для всего файла (ru, en, ...).
-                          По умолчанию пусто: язык определяется моделью сама
-                          (по первым 30 секундам записи). Если задан - детекция
-                          не запускается вовсе; любой запрос может переопределить
-                          язык query-параметром language.
+    WHISPER_LANGUAGE - язык, зафиксированный для всего файла (ru, uk, en, ...).
+                          По умолчанию пусто или auto: язык определяется моделью
+                          сама (по первым 30 секундам записи). Если задан -
+                          детекция не запускается вовсе; любой запрос может
+                          переопределить язык query-параметром language.
     WHISPER_DEVICE  - cpu | cuda
     WHISPER_COMPUTE - int8 (для CPU) | float16 (для GPU)
     WHISPER_BATCH_SIZE - авто-режим или число: сколько 30-секундных фрагментов
@@ -39,13 +39,14 @@
     WHISPER_PARAGRAPHS     - true/false: разбивка текста на абзацы (по умолчанию true)
     WHISPER_POLISH_MODEL   - репозиторий Hugging Face с GGUF-моделью или путь
                              к локальному .gguf (по умолчанию
-                             Qwen/Qwen2.5-1.5B-Instruct-GGUF)
+                             unsloth/gemma-3-4b-it-GGUF)
     WHISPER_POLISH_FILE    - имя файла GGUF в репозитории (по умолчанию
-                             qwen2.5-1.5b-instruct-q4_k_m.gguf)
+                             gemma-3-4b-it-Q4_K_M.gguf)
     WHISPER_POLISH_CHUNK   - максимальный размер куска текста в знаках, подаваемого
                              LLM за один раз (по умолчанию 5000)
     WHISPER_POLISH_THREADS - число потоков ЦП для llama.cpp (по умолчанию все)
 """
+import itertools
 import json
 import logging
 import os
@@ -86,25 +87,28 @@ def _env_bool(name: str, default: bool) -> bool:
 # Значения по умолчанию дробления на сегменты. Переопределяются переменными
 # окружения при запуске; веб-интерфейс берёт их же из /config при загрузке
 # страницы, а любой клиент может подставить свои в query-параметрах запроса.
-# Язык по умолчанию: пусто = определить автоматически (по первым 30 секундам).
-# Если задан (например WHISPER_LANGUAGE=ru), детекция языка не запускается -
-# это надёжнее для близких языков (русский/украинский), где детектор путается.
+# Язык по умолчанию: пусто или auto = определить автоматически (по первым 30
+# секундам). Если задан (например WHISPER_LANGUAGE=ru), детекция языка не
+# запускается - это надёжнее для близких языков (русский/украинский), где
+# детектор путается.
 LANGUAGE_DEFAULT = os.getenv("WHISPER_LANGUAGE", "").strip().lower() or None
+if LANGUAGE_DEFAULT == "auto":
+    LANGUAGE_DEFAULT = None
 
 VAD_DEFAULT = _env_bool("WHISPER_VAD", True)
 MIN_SILENCE_MS_DEFAULT = max(0, int(os.getenv("WHISPER_MIN_SILENCE_MS", "2000")))
 COND_PREV_DEFAULT = _env_bool("WHISPER_COND_PREV", True)
 SHORT_LINES_DEFAULT = _env_bool("WHISPER_SHORT_LINES", True)
 
-# Постобработка расшифровки второй, небольшой LLM той же размерности, что и
-# whisper turbo: Qwen2.5-1.5B-Instruct (1.5B параметров) в квантовании Q4_K_M
-# весит ~1 ГБ и на CPU выдаёт десетки токенов в секунду. Исправляет явные
-# ошибки распознавания; абзацы по смыслу добавляет эвристика ниже. Модель скачивается
-# автоматически в кэш Hugging Face при первом обращении к /polish.
+# Постобработка расшифровки второй, небольшой LLM: Gemma 3 4B Instruct
+# (4B параметров) в квантовании Q4_K_M весит ~2.5 ГБ и на CPU выдаёт
+# десетки токенов в секунду. Исправляет явные ошибки распознавания; абзацы
+# по смыслу добавляет эвристика ниже. Модель скачивается автоматически в кэш
+# Hugging Face при первом обращении к /polish.
 POLISH_ENABLED = _env_bool("WHISPER_POLISH", True)
 PARAGRAPHS_ENABLED = _env_bool("WHISPER_PARAGRAPHS", True)
-POLISH_MODEL = os.getenv("WHISPER_POLISH_MODEL", "Qwen/Qwen2.5-1.5B-Instruct-GGUF").strip()
-POLISH_FILE = os.getenv("WHISPER_POLISH_FILE", "qwen2.5-1.5b-instruct-q4_k_m.gguf").strip()
+POLISH_MODEL = os.getenv("WHISPER_POLISH_MODEL", "unsloth/gemma-3-4b-it-GGUF").strip()
+POLISH_FILE = os.getenv("WHISPER_POLISH_FILE", "gemma-3-4b-it-Q4_K_M.gguf").strip()
 # Куски для вычитки: размер в СЛОВАХ (не знаках) - так проще прикинуть,
 # сколько текста влезает в контекст модели. Граница куска всегда по концу
 # предложения. Переопределяется через WHISPER_POLISH_CHUNK.
@@ -134,27 +138,33 @@ pipeline: Optional[BatchedInferencePipeline] = None
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global model, pipeline
-    # Модель грузится один раз при старте сервера, а не на каждый запрос.
+    # Модель грузится один раз при старте сервера, а не на каждый запрос. Если
+    # её нет в локальном кэше, скачивание идёт в фоновом потоке с отслеживанием
+    # прогресса: сервер сразу начинает принимать запросы, а веб-интерфейс
+    # показывает ход загрузки - поэтому таймаут реверс-прокси при первом
+    # запуске не возникает.
     repo = _whisper_repo_id()
     cached = repo is not None and _hf_cached(repo, "model.bin")
     if repo and not cached:
         log.info("Модель Whisper %r не найдена в локальном кэше - "
-                 "начинается скачивание с Hugging Face (%s), это может "
-                 "занять несколько минут...", MODEL_SIZE, repo)
-    elif cached:
-        log.info("Используется кэшированная модель Whisper %r", MODEL_SIZE)
-    t0 = time.time()
-    try:
+                 "начинается фоновое скачивание с Hugging Face (%s); "
+                 "прогресс виден в веб-интерфейсе", MODEL_SIZE, repo)
+        _ensure_whisper_download()
+    else:
+        t0 = time.time()
         model = WhisperModel(MODEL_SIZE, device=DEVICE, compute_type=COMPUTE_TYPE)
-    except Exception as e:
-        if repo and not cached:
-            log.error("Не удалось скачать/загрузить модель Whisper %r: %s",
-                      MODEL_SIZE, e)
-        raise
-    log.info("Модель Whisper %r загружена (%.1f с)", MODEL_SIZE, time.time() - t0)
-    # Пайплайн батчинга - тонкая обёртка над той же моделью; если batch_size=1,
-    # он просто не используется.
-    pipeline = BatchedInferencePipeline(model)
+        # Пайплайн батчинга - тонкая обёртка над той же моделью; если batch_size=1,
+        # он просто не используется.
+        pipeline = BatchedInferencePipeline(model)
+        log.info("Модель Whisper %r загружена (%.1f с)", MODEL_SIZE, time.time() - t0)
+    # Модель вычитки тоже скачивается в фоне при старте: когда пользователь
+    # нажмёт кнопку «Вычитать и разбить на абзацы», она обычно уже в кэше.
+    if POLISH_ENABLED and not _polish_is_local() \
+            and not _hf_cached(POLISH_MODEL, POLISH_FILE):
+        log.info("Модель для вычитки %s (%s) не найдена в локальном кэше - "
+                 "начинается фоновое скачивание с Hugging Face...",
+                 POLISH_MODEL, POLISH_FILE)
+        _ensure_polish_download()
     yield
     model = None
     pipeline = None
@@ -220,6 +230,321 @@ def _whisper_repo_id() -> Optional[str]:
         return MODEL_SIZE
     return None
 
+
+# ---------- Отслеживание скачивания моделей: прогресс и heartbeat ----------
+
+_BAR_IDS = itertools.count()
+_DOWNLOADS: dict = {}
+_DOWNLOADS_LOCK = threading.Lock()
+# Счётчик последовательных неудачных попыток скачивания по метке: если
+# сеть отвалилась совсем, клиент должен увидеть ошибку, а не висеть в
+# «0% вечно». Успешная скачивание обнуляет счётчик.
+_DOWNLOAD_FAILURES: dict = {}
+MAX_CONSECUTIVE_FAILURES = 5
+
+
+def _note_failure(label: str) -> int:
+    with _DOWNLOADS_LOCK:
+        _DOWNLOAD_FAILURES[label] = _DOWNLOAD_FAILURES.get(label, 0) + 1
+        return _DOWNLOAD_FAILURES[label]
+
+
+def _note_success(label: str) -> None:
+    with _DOWNLOADS_LOCK:
+        _DOWNLOAD_FAILURES.pop(label, None)
+# Как часто (секунды) отдавать строку прогресса, пока модель скачивается.
+# Этот интервал заодно служит heartbeat для реверс-прокси: пока строки
+# идут, соединение не простаивает, и никакой таймаут прокси (даже дефолтные
+# 50 секунд HAProxy) не рвёт его.
+DOWNLOAD_POLL_SEC = 2.0
+
+
+class _DownloadState:
+    """Прогресс скачивания одной модели: объёмы, байты, ошибка.
+
+    Байты считаются ПОКАТНО на каждый бар huggingface_hub, а итоговый прогресс
+    - максимум по барам: HF в некоторых сценариях (xet-закачка внутри
+    snapshot_download) проводит одни и те же байты через два барта одновременно,
+    и суммирование вдвое завысило бы прогресс. Общий объём (total) берётся не из
+    баров, а из метаданных репозитория Hugging Face (_repo_total_bytes): у
+    Transfer-бара хранилище total подгоняется под уже скачанное и правде не
+    соответствует.
+    """
+
+    def __init__(self, label: str):
+        self.label = label
+        self._lock = threading.Lock()
+        self._bars: dict = {}  # bar_id -> байты, учтённые этим баром
+        self._total = 0
+        self.error: Optional[BaseException] = None
+        self.finished = threading.Event()
+
+    def add_bytes(self, bar_id: int, n: int) -> None:
+        with self._lock:
+            self._bars[bar_id] = self._bars.get(bar_id, 0) + int(n)
+
+    def set_total(self, n: int) -> None:
+        with self._lock:
+            self._total = max(self._total, int(n))
+
+    def fail(self, exc: BaseException) -> None:
+        with self._lock:
+            self.error = exc
+        # Разблокировать всех, кто ждёт этой загрузки (/polish, /stream): без
+        # этого при ошибке скачивания они висели бы вечность.
+        self.finished.set()
+
+    def finish(self) -> None:
+        self.finished.set()
+
+    @property
+    def downloaded(self) -> int:
+        with self._lock:
+            return max(self._bars.values()) if self._bars else 0
+
+    @property
+    def total(self) -> int:
+        with self._lock:
+            return self._total
+
+    @property
+    def percent(self) -> float:
+        t = self.total
+        return 100.0 * self.downloaded / t if t else 0.0
+
+
+def _repo_total_bytes(repo_id: str, patterns: list) -> int:
+    """Суммарный размер файлов репозитория Hugging Face, подходящих под маски.
+
+    Один запрос к API при старте скачивания - даёт клиенту честный процент.
+    Если API недоступен (офлайн, лимиты), возвращаем 0: прогресс тогда
+    показывается только в байтах, но не ломается.
+    """
+    try:
+        import fnmatch
+        from huggingface_hub import HfApi
+        info = HfApi().model_info(repo_id, files_metadata=True)
+        total = 0
+        for sib in info.siblings:
+            name = sib.rfilename
+            if any(fnmatch.fnmatch(name, p) for p in patterns):
+                total += getattr(sib, "size", 0) or 0
+        return total
+    except Exception:
+        return 0
+
+
+def _make_hub_progress_class(state: _DownloadState):
+    """Создаёт для huggingface_hub класс прогресс-бара, привязанный к state.
+
+    Наследуемся от настоящего tqdm: huggingface_hub 2.x обращается к бару
+    довольно требовательно (.format_dict, .set_description_str, .set_postfix_str
+    и т.д.) - настоящий tqdm guaranteeует все эти атрибуты, и никакой
+    несовместимости не будет. Свой update() только учитывает байты в state
+    (поканно на бар; итоговый прогресс - максимум по барам, см. _DownloadState).
+
+    Метод update_transfer определён намеренно: его наличие сообщает xet-загрузчику
+    HF, что надо использовать один бар на файл вместо двух зеркальных.
+    """
+    try:
+        from tqdm import tqdm as _TqdmBase
+    except ImportError:
+        _TqdmBase = object
+
+    class _HubProgress(_TqdmBase):
+        def __init__(self, *args, **kwargs):
+            self._state = state
+            self._bar_id = next(_BAR_IDS)
+            if _TqdmBase is not object:
+                # HF для tqdm-подклассов внедряет kwargs name/disable; ванильный
+                # tqdm на name падает с TqdmKeyError - гасим его здесь.
+                kwargs.pop("name", None)
+                kwargs.setdefault("disable", True)  # не мешаем логам сервера
+                super().__init__(*args, **kwargs)
+            else:
+                self.total = int(kwargs.get("total") or 0)
+                self.n = 0
+                self.desc = kwargs.get("desc") or ""
+
+        def update(self, n=1):
+            if _TqdmBase is not object:
+                try:
+                    super().update(n)
+                except Exception:
+                    pass
+            self._state.add_bytes(self._bar_id, n)
+
+        def update_transfer(self, n=1):
+            # xet: сетевые байты дублируют обычные - не считаем их вторым
+            # разом (максимум по барам в _DownloadState и так бы справился,
+            # но здесь мы гасим дубль на входе).
+            pass
+
+        def refresh(self):
+            pass
+
+        def close(self):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    return _HubProgress
+
+
+def _spawn_download_thread(label: str, state: _DownloadState, fn) -> None:
+    """Запускает fn(state) в фоновом демон-потоке, логируя успех/ошибку."""
+    def runner():
+        try:
+            fn(state)
+        except BaseException as e:
+            n = _note_failure(label)
+            state.fail(e)
+            log.error("Не удалось скачать модель %r (попытка %d): %s: %s",
+                      label, n, e.__class__.__name__, e)
+        else:
+            _note_success(label)
+            state.finish()
+            log.info("Модель %r скачана успешно", label)
+    threading.Thread(target=runner, daemon=True,
+                     name=f"download-{label}").start()
+
+
+def _start_download(label: str, fn) -> _DownloadState:
+    """Идемпотентный запуск скачивания по метке.
+
+    Если скачивание с этой меткой уже идёт - возвращает существующее состояние;
+    если предыдущая попытка упала с ошибкой - начинает новую (повторный запрос
+    из веб-интерфейса служит повторной попыткой).
+    """
+    with _DOWNLOADS_LOCK:
+        st = _DOWNLOADS.get(label)
+        if st is not None and st.error is None:
+            return st  # скачивание идёт или уже завершено
+        st = _DownloadState(label)
+        _DOWNLOADS[label] = st
+    _spawn_download_thread(label, st, fn)
+    return st
+
+
+def _ensure_whisper_download() -> Optional[_DownloadState]:
+    """Следит, чтобы модель Whisper скачивалась (в фоне); state или None.
+
+    None означает, что скачивать нечего: модель уже в кэше либо WHISPER_MODEL -
+    локальный путь/неизвестное имя (там faster-whisper разбирается сам).
+    """
+    repo = _whisper_repo_id()
+    if repo is None:
+        return None
+    with _DOWNLOADS_LOCK:
+        st = _DOWNLOADS.get("whisper")
+        if st is not None and st.error is None:
+            return st  # идёт или завершено
+        if st is None and _hf_cached(repo, "model.bin"):
+            return None
+    return _start_download("whisper", _load_whisper_background)
+
+
+# Какие файлы модели тянуть с HF: тот же набор, что у faster_whisper.utils.download_model.
+_WHISPER_ALLOW_PATTERNS = ["config.json", "preprocessor_config.json",
+                            "model.bin", "tokenizer.json", "vocabulary.*"]
+
+
+def _load_whisper_background(state: _DownloadState) -> None:
+    """Скачивает модель Whisper с отслеживанием прогресса и грузит в глобальные.
+
+    Набор файлов такой же, как у faster_whisper.utils.download_model; после
+    скачивания каталог передаётся в WhisperModel напрямую, поэтому тот второй
+    раз в сеть не обращается.
+    """
+    global model, pipeline
+    from huggingface_hub import snapshot_download
+    state.set_total(_repo_total_bytes(_whisper_repo_id(), _WHISPER_ALLOW_PATTERNS))
+    local_dir = snapshot_download(
+        repo_id=_whisper_repo_id(),
+        allow_patterns=_WHISPER_ALLOW_PATTERNS,
+        tqdm_class=_make_hub_progress_class(state))
+    model = WhisperModel(local_dir, device=DEVICE, compute_type=COMPUTE_TYPE)
+    pipeline = BatchedInferencePipeline(model)
+
+
+def _polish_is_local() -> bool:
+    """WHISPER_POLISH_MODEL - это путь к локальному .gguf (а не репозиторий)?"""
+    return Path(POLISH_MODEL).suffix.lower() == ".gguf"
+
+
+def _ensure_polish_download() -> Optional[_DownloadState]:
+    """Следит, чтобы модель вычитки скачивалась (в фоне); state или None."""
+    if _polish_is_local():
+        return None
+    if _hf_cached(POLISH_MODEL, POLISH_FILE):
+        return None
+    return _start_download("polish", _download_polish_background)
+
+
+def _download_polish_background(state: _DownloadState) -> None:
+    from huggingface_hub import hf_hub_download
+    state.set_total(_repo_total_bytes(POLISH_MODEL, [POLISH_FILE]))
+    hf_hub_download(repo_id=POLISH_MODEL, filename=POLISH_FILE,
+                    tqdm_class=_make_hub_progress_class(state))
+
+
+def _download_lines(state: _DownloadState, what: str, model_name: str):
+    """NDJSON-строки с ходом скачивания; при ошибке бросает RuntimeError.
+
+    Строка отдаётся каждые DOWNLOAD_POLL_SEC даже если ничего не скачалось -
+    это heartbeat: соединение с реверс-прокси не простаивает, и никакой его
+    таймаут не рвёт ответ во время долгой загрузки модели.
+    """
+    while not state.finished.is_set():
+        if state.error is not None:
+            raise RuntimeError(f"не удалось скачать модель {model_name}: {state.error}")
+        if _DOWNLOAD_FAILURES.get(state.label, 0) >= MAX_CONSECUTIVE_FAILURES:
+            raise RuntimeError(f"модель {model_name} не удаётся скачать "
+                              f"({MAX_CONSECUTIVE_FAILURES} попыток подряд) - проверьте сеть")
+        yield _ndjson({"type": "download", "what": what, "model": model_name,
+                       "downloaded": state.downloaded, "total": state.total,
+                       "percent": round(state.percent, 1)})
+        time.sleep(DOWNLOAD_POLL_SEC)
+
+
+def _model_wait_lines():
+    """Пока модель Whisper не загружена: строки прогресса + heartbeat.
+
+    Используется в /stream: при первом запуске модель может скачиваться в фоне,
+    и клиенту нужно видеть прогресс, а не получать 503 или таймаут прокси.
+    """
+    while model is None:
+        state = _ensure_whisper_download()
+        if state is not None:
+            if state.error is not None:
+                raise RuntimeError(f"не удалось скачать модель Whisper: {state.error}")
+            if _DOWNLOAD_FAILURES.get(state.label, 0) >= MAX_CONSECUTIVE_FAILURES:
+                raise RuntimeError("модель Whisper не удаётся скачать "
+                                  f"({MAX_CONSECUTIVE_FAILURES} попыток подряд) - проверьте сеть")
+            yield _ndjson({"type": "download", "what": "whisper", "model": MODEL_SIZE,
+                           "downloaded": state.downloaded, "total": state.total,
+                           "percent": round(state.percent, 1)})
+        else:
+            # Скачивание не отслеживается (локальный путь) - модель грузится;
+            # строку-heartbeat всё равно отдаём, чтобы прокси не резал связь.
+            yield _ndjson({"type": "download", "what": "whisper", "model": MODEL_SIZE,
+                           "downloaded": 0, "total": 0, "percent": None})
+        time.sleep(DOWNLOAD_POLL_SEC)
+
+
+def _model_unavailable_detail() -> str:
+    """Пояснение к 503 для нестриминговых эндпоинтов: модель скачивается?"""
+    state = _DOWNLOADS.get("whisper")
+    if state is not None and state.error is None and not state.finished.is_set():
+        return (f"модель Whisper скачивается: {state.percent:.0f}% "
+                f"({state.downloaded} из {state.total} байт)")
+    return "model is not loaded"
+
+
 app = FastAPI(title="Whisper mini-server", lifespan=lifespan)
 
 
@@ -251,12 +576,13 @@ def _resolve_language(value: Optional[str]) -> Optional[str]:
     """Язык запроса -> значение для faster-whisper.
 
     None (параметр вообще не передан) - берётся дефолт из WHISPER_LANGUAGE;
-    пустая строка (в UI выбран «Авто») - явное автоопределение, даже если
+    пустая строка или «auto» - явное автоопределение, даже если
     WHISPER_LANGUAGE задан; иначе - указанный язык.
     """
     if value is None:
         return LANGUAGE_DEFAULT
-    return value.strip().lower() or None
+    v = value.strip().lower()
+    return None if v in ("", "auto") else v
 
 
 def _resolve_batch_size(value) -> int:
@@ -313,7 +639,7 @@ def _word_list(seg) -> list:
 async def _transcribe(file: UploadFile, language: Optional[str], batch_size: int, words: bool, **model_kwargs) -> dict:
     language = _resolve_language(language)
     if model is None:
-        raise HTTPException(status_code=503, detail="model is not loaded")
+        raise HTTPException(status_code=503, detail=_model_unavailable_detail())
     path = await _save_upload(file)
     try:
         if batch_size > 1:
@@ -342,7 +668,15 @@ async def _transcribe(file: UploadFile, language: Optional[str], batch_size: int
 
 @app.get(BASE_PATH + "/health")
 def health():
-    return {"status": "ok", "model": MODEL_SIZE}
+    """Проверка живости. Дополнительно сообщает, готова ли модель и какой
+    прогресс скачивания в фоне (если модель ещё качается)."""
+    state = _DOWNLOADS.get("whisper")
+    download = None
+    if state is not None and state.error is None and not state.finished.is_set():
+        download = {"downloaded": state.downloaded, "total": state.total,
+                    "percent": round(state.percent, 1)}
+    return {"status": "ok", "model": MODEL_SIZE,
+            "model_ready": model is not None, "download": download}
 
 
 @app.get(BASE_PATH + "/config")
@@ -453,16 +787,27 @@ def _resolve_gguf() -> Path:
     except ImportError:
         raise HTTPException(status_code=503,
                             detail="не установлен huggingface_hub: pip install huggingface_hub")
-    if not _hf_cached(POLISH_MODEL, POLISH_FILE):
-        log.info("Модель для вычитки %s (%s) не найдена в локальном кэше - "
-                 "начинается скачивание с Hugging Face...", POLISH_MODEL, POLISH_FILE)
+    # Скачивание (если нужно) идёт в фоновом потоке с отслеживанием прогресса;
+    # здесь мы его просто ждём. Строки прогресса для клиента эндпоинт /polish
+    # отдаёт до вызова этой функции.
+    state = _ensure_polish_download()
+    if state is not None:
+        state.finished.wait()
+        if state.error is not None:
+            log.error("Не удалось скачать модель для вычитки %s: %s",
+                      POLISH_MODEL, state.error)
+            raise HTTPException(status_code=503,
+                                detail=f"не удалось скачать модель вычитки: {state.error}")
     t0 = time.time()
     try:
-        path = hf_hub_download(repo_id=POLISH_MODEL, filename=POLISH_FILE)
+        # К этому моменту файл гарантированно в кэше (скачан раньше или
+        # фоновым потоком выше): local_files_only не даёт уйти в сеть.
+        path = hf_hub_download(repo_id=POLISH_MODEL, filename=POLISH_FILE,
+                               local_files_only=True)
     except Exception as e:
-        log.error("Не удалось скачать модель для вычитки %s: %s", POLISH_MODEL, e)
+        log.error("Не удалось загрузить модель для вычитки %s: %s", POLISH_MODEL, e)
         raise
-    log.info("Модель для вычитки %s скачана и загружена (%.1f с)",
+    log.info("Модель для вычитки %s загружена (%.1f с)",
              POLISH_FILE, time.time() - t0)
     return Path(path)
 
@@ -557,11 +902,19 @@ async def polish(request: Request):
         try:
             chunks = _split_chunks(text, POLISH_CHUNK_WORDS) if use_llm else [text]
             # Строку info отдаём СНАЧАЛА - до загрузки LLM: при первом запуске
-            # модель постобработки (~1 ГБ) скачивается с HF, и если бы сервер
+            # модель постобработки (~2.5 ГБ) скачивается с HF, и если бы сервер
             # молчал всё это время, браузер мог бы оборвать соединение. Заодно
             # клиент сразу видит, сколько фрагментов его ждёт.
             yield _ndjson({"type": "info", "chunks": len(chunks),
                           "llm": use_llm, "paragraphs": use_par})
+            if use_llm:
+                # При первом запуске модель вычитки (~2.5 ГБ) скачивается: пока
+                # она качается, отдаём ход загрузки - эти строки заодно
+                # heartbeat для реверс-прокси, соединение не простаивает.
+                state = _ensure_polish_download()
+                if state is not None:
+                    for line in _download_lines(state, "polish", POLISH_FILE):
+                        yield line
             llm = _get_llm() if use_llm else None
             pieces = []
             for i, chunk in enumerate(chunks):
@@ -643,9 +996,12 @@ async def stream(file: UploadFile = File(...), language: Optional[str] = None,
                  batch_size: Optional[str] = None,
                  words: bool = SHORT_LINES_DEFAULT):
     """Стриминг расшифровки в NDJSON: строка info, затем сегменты по мере
-    готовности, затем done. Формат позволяет показывать прогресс в браузере."""
-    if model is None:
-        raise HTTPException(status_code=503, detail="model is not loaded")
+    готовности, затем done. Формат позволяет показывать прогресс в браузере.
+
+    Если модель ещё не загружена (скачивается при первом запуске), поток
+    сначала отдаёт строки download с ходом загрузки - соединение остаётся
+    живым, а пользователь видит прогресс вместо ошибки или таймаута.
+    """
     language = _resolve_language(language)
     path = await _save_upload(file)
     bs = _resolve_batch_size(batch_size)
@@ -653,6 +1009,10 @@ async def stream(file: UploadFile = File(...), language: Optional[str] = None,
 
     def generate():
         try:
+            # Ждём загрузки модели, отдавая ход скачивания (это же -
+            # heartbeat для реверс-прокси).
+            for line in _model_wait_lines():
+                yield line
             if bs > 1:
                 segments, info = pipeline.transcribe(path, language=language,
                                                     batch_size=bs, **model_kwargs)

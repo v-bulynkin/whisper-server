@@ -55,17 +55,10 @@
     <summary>Детальные настройки (обычно трогать не нужно)</summary>
     <div class="opt">
       <label><strong>Язык записи:</strong>
-      <select id="opt-language">
-        <option value="">Авто (определить по первым 30 секундам)</option>
-        <option value="ru">Русский</option>
-        <option value="uk">Українська</option>
-        <option value="be">Беларуская</option>
-        <option value="en">English</option>
-      </select></label>
-      <p>По умолчанию язык определяет сама модель - по первым 30 секундам
-      записи. Близкие языки она путает: русскую запись может принять за
-      украинскую. Если знаете язык записи - выберите его здесь, и детекция
-      не будет запускаться вовсе.</p>
+      <input type="text" id="opt-language" value="auto" size="6"></label>
+      <p>По умолчанию, язык определяет сама модель - по первым 30 секундам
+      записи (значение auto). Если язык определяется неверно - задайте его
+      здесь принудительно (ru, en и т. д., см. <a href="https://whisper-api.com/docs/languages/">список кодов языков</a>).</p>
     </div>
     <div class="opt">
       <label><input type="checkbox" id="opt-vad" checked> <strong>Разбивать запись по паузам</strong></label>
@@ -139,7 +132,7 @@ const drop = $("drop"), fileInput = $("file"), segmentsEl = $("segments"),
       resultEl = $("result"), resultWrap = $("result-wrap"), cancelBtn = $("btn-cancel");
 
 let controller = null, polishCtrl = null, currentName = "audio", segments = [], allWords = [],
-    shortMode = false, liveCur = null;
+    shortMode = false, liveCur = null, baseStatus = "", passiveDownload = false;
 
 // Собирает из пословных таймстемпов короткие субтитные строки: новая строка
 // начинается после [.!?…] и при превышении maxChars. Так строки получаются
@@ -222,8 +215,53 @@ window.addEventListener("dragover", e => e.preventDefault());
 window.addEventListener("drop", e => e.preventDefault());
 
 fetch(BASE + "/health").then(r => r.json())
-  .then(d => { $("model-badge").textContent = "модель: " + d.model; })
+  .then(d => {
+    $("model-badge").textContent = "модель: " + d.model;
+    if (d.download) pollModelDownload();
+  })
   .catch(() => { $("model-badge").textContent = "сервер недоступен"; });
+
+// Форматирует байты в человекочитаемый вид (КБ/МБ/ГБ).
+function fmtBytes(n) {
+  if (!n || n <= 0) return "";
+  const u = ["Б", "КБ", "МБ", "ГБ"];
+  let i = 0, v = n;
+  while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+  return (i === 0 ? Math.round(v) : v.toFixed(1)) + " " + u[i];
+}
+
+// Строка {"type":"download",...} от сервера: модель скачивается в фоне.
+// Показывает ход загрузки (проценты и объём). Полосу прогресса трогаем
+// только при распознавании (bar=true) - там она нужна для сегментов.
+function dlStatus(msg, bar) {
+  const name = msg.what === "whisper" ? "модели Whisper" : "модели вычитки";
+  if (!msg.total) {
+    statusEl.textContent = `Загрузка ${name}...`;
+    return;
+  }
+  const pct = msg.percent != null ? msg.percent : msg.downloaded / msg.total * 100;
+  statusEl.textContent = `Скачивание ${name}: ${pct.toFixed(1)}% (${fmtBytes(msg.downloaded)} из ${fmtBytes(msg.total)})`;
+  if (bar) progressEl.style.width = Math.min(100, pct).toFixed(1) + "%";
+}
+
+// При первом запуске сервер скачивает модель в фоне - показываем этот
+// прогресс сразу на странице, не дожидаясь, пока пользователь что-то бросит.
+// Как только пользователь начинает распознавание, статус ведёт /stream.
+function pollModelDownload() {
+  passiveDownload = true;
+  const timer = setInterval(() => {
+    fetch(BASE + "/health").then(r => r.json()).then(d => {
+      if (!passiveDownload) { clearInterval(timer); return; }
+      if (!d.download) {
+        clearInterval(timer);
+        passiveDownload = false;
+        statusEl.textContent = "Модель загружена: " + d.model;
+        return;
+      }
+      dlStatus({ what: "whisper", ...d.download }, false);
+    }).catch(() => { clearInterval(timer); passiveDownload = false; });
+  }, 2000);
+}
 
 // Затенение созависимых опций: «длина паузы» имеет смысл только при
 // включённой разбивке по паузам (VAD), а «учитывать предыдущий текст» -
@@ -258,7 +296,7 @@ fetch(BASE + "/config").then(r => r.json()).then(d => {
   $("opt-cond-prev").checked = !!d.cond_prev;
   $("opt-batch").value = d.batch_size_env || d.batch_size;
   $("opt-short-lines").checked = !!d.short_lines;
-  $("opt-language").value = d.language || "";
+  $("opt-language").value = d.language || "auto";
   autoBatch = Math.max(1, Math.floor((d.cpu_count || 4) / 4));
   syncDeps();
   // Кнопка постобработки видна, если на сервере включена вычитка моделью
@@ -308,7 +346,9 @@ async function polishText() {
         if (!line) continue;
         let msg;
         try { msg = JSON.parse(line); } catch (e) { continue; }
-        if (msg.type === "info") {
+        if (msg.type === "download") {
+          dlStatus(msg, false);
+        } else if (msg.type === "info") {
           total = msg.chunks || 0;
         } else if (msg.type === "chunk") {
           // Куски - это непрерывные части одного текста: склеиваем пробелом.
@@ -386,6 +426,7 @@ function resetUI(file) {
   segments = [];
   allWords = [];
   liveCur = null;
+  passiveDownload = false;
   segmentsEl.innerHTML = "";
   resultEl.value = "";
   errorEl.hidden = true;
@@ -393,7 +434,8 @@ function resetUI(file) {
   progressEl.style.width = "0%";
   cancelBtn.hidden = false;
   currentName = (file.name || "audio").replace(/\.[^.]+$/, "");
-  statusEl.textContent = `Файл: ${file.name} (${(file.size / 1048576).toFixed(2)} МБ)`;
+  baseStatus = `Файл: ${file.name} (${(file.size / 1048576).toFixed(2)} МБ)`;
+  statusEl.textContent = baseStatus;
 }
 
 function addSegment(seg) {
@@ -426,7 +468,7 @@ async function start(file) {
   const fd = new FormData();
   fd.append("file", file);
   const qs = new URLSearchParams({
-    language: $("opt-language").value,
+    language: $("opt-language").value.trim(),
     vad: $("opt-vad").checked ? "true" : "false",
     min_silence_ms: $("opt-min-silence").value || "2000",
     cond_prev: $("opt-cond-prev").checked ? "true" : "false",
@@ -460,9 +502,11 @@ async function start(file) {
         if (!line) continue;
         let msg;
         try { msg = JSON.parse(line); } catch (e) { continue; }
-        if (msg.type === "info") {
+        if (msg.type === "download") {
+          dlStatus(msg, true);
+        } else if (msg.type === "info") {
           total = msg.duration || 0;
-          statusEl.textContent += ` | язык: ${msg.language} (уверенность ${(msg.language_probability ?? 0).toFixed(2)})`;
+          statusEl.textContent = baseStatus + ` | язык: ${msg.language} (уверенность ${(msg.language_probability ?? 0).toFixed(2)})`;
         } else if (msg.type === "segment") {
           if (shortMode && msg.words) {
             segments.push(msg);
@@ -473,8 +517,7 @@ async function start(file) {
             if (msg.words) allWords.push(...msg.words);
           }
           setProgress(msg.end, total);
-          statusEl.textContent = statusEl.textContent.split(" | ")[0]
-            + ` | распознано ${fmt(msg.end)} из ${fmt(total)}`;
+          statusEl.textContent = baseStatus + ` | распознано ${fmt(msg.end)} из ${fmt(total)}`;
         } else if (msg.type === "error") {
           showError(msg.detail);
         } else if (msg.type === "done") {
