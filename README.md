@@ -44,7 +44,7 @@ uvicorn server:app --host 0.0.0.0 --port 8000
 | `WHISPER_MODEL`   | `tiny` / `base` / `small` / `medium` / `large-v3` / `turbo` | `small` |
 | `WHISPER_DEVICE`  | `cpu` / `cuda`                          | `cpu` |
 | `WHISPER_COMPUTE` | `int8` (cpu) / `float16` (gpu)           | `int8` |
-| `WHISPER_LANGUAGE`    | язык записи (`ru`, `uk`, `en`, ...): если задан, детекция языка не запускается; `auto`/пусто - определять автоматически | пусто (автоопределение) |
+| `WHISPER_LANGUAGE`    | язык записи (`ru`, `uk`, `en`, ...), `auto`/пусто - определять автоматически.  См.&nbsp;[список языковых кодов](https://whisper-api.com/docs/languages/) | пусто (автоопределение) |
 | `WHISPER_VAD`            | `true` / `false` - разбивать ли запись по паузам | `true` |
 | `WHISPER_MIN_SILENCE_MS` | длина паузы в мс, после которой начинается новый отрезок | `2000` |
 | `WHISPER_COND_PREV`      | `true` / `false` - учитывать ли предыдущий текст | `true` |
