@@ -23,12 +23,15 @@ COPY requirements-diarize.txt /tmp/requirements-diarize.txt
 # поставленные с --prefix=/install, туда сами не попадают - без этой строки
 # pip «не знает» про уже установленный torch и при установке pyannote.audio
 # тянет его заново с PyPI в CUDA-варианте (с nvidia-* зависимостями, это
-# ещё ~5 ГБ поверх образа).
+# ещё ~5 ГБ поверх образа). Путь к site-packages ищем через find, а не
+# вычисляем из sysconfig: раскладку --prefix pip считает по своей схеме,
+# и она может не совпадать с дефолтной (именно это и давало CUDA-torch).
 RUN if [ "$WITH_DIARIZE" = "true" ]; then \
-        export PYTHONPATH=/install$(python -c 'import sysconfig as sc; print(sc.get_paths()["purelib"])'); \
         pip install --no-cache-dir --prefix=/install torch torchaudio \
             --index-url https://download.pytorch.org/whl/cpu; \
+        export PYTHONPATH="$(find /install -type d -name site-packages | head -n1)"; \
         pip install --no-cache-dir --prefix=/install pyannote.audio; \
+        python -c "import torch; v = torch.__version__; assert 'cu' not in v, 'torch ' + v + ': приехала CUDA-сборка - образ потянет гигабайты nvidia-*'"; \
     fi
 
 # ----------Stage 2: рантайм----------
