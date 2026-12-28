@@ -70,6 +70,20 @@
       на диаризацию (см. README).</p>
     </div>
     <div class="opt">
+      <label><input type="checkbox" id="opt-correction" checked> <strong>Вычитать текст</strong></label>
+      <p>По завершении распознавания текст проходит вычитку второй, небольшой
+      моделью: она исправляет явные ошибки распознавания - перепутанные и
+      слепленные слова, пунктуацию, заглавные буквы. Оговорки и повторы не
+      трогает. Снимите галочку, если нужен «сырой» текст без вычитки.</p>
+    </div>
+    <div class="opt">
+      <label><input type="checkbox" id="opt-paragraphs" checked> <strong>Разбивать на абзацы</strong></label>
+      <p>Готовый текст разбивается на абзацы: по смене говорящего (если
+      включена диаризация) и по смене темы. Это делает быстрая эвристика,
+      вторая модель при этом не задействуется. Снимите галочку, если нужен
+      сплошной текст.</p>
+    </div>
+    <div class="opt">
       <label><input type="checkbox" id="opt-vad" checked> <strong>Разбивать запись по паузам</strong></label>
       <p>Программа сама находит в записи паузы, убирает тишину и делит её на
       отрезки. Включено по умолчанию и подходит почти всегда; выключать смысла
@@ -80,8 +94,8 @@
       <input type="number" id="opt-min-silence" value="2000" min="0" step="500"></label>
       <p>Пауза длиннее этого значения становится границей отрезка. 2000 мс
       подходит для обычной разговорной речи. Для стихов и выразительного чтения,
-      где паузы короткие, но частые, это значение может быть маловато - текст
-      начнёт дробиться на слова; тогда попробуйте увеличить (4000-6000).</p>
+      где паузы более долгие, это значение может быть маловато - текст начнёт
+      дробиться на слова; тогда попробуйте увеличить (4000-6000).</p>
     </div>
     <div class="opt">
       <label><input type="checkbox" id="opt-short-lines" checked> <strong>Короткие строки в субтитрах (.srt)</strong></label>
@@ -116,7 +130,6 @@
   <div id="result-wrap" hidden>
     <textarea id="result" readonly spellcheck="false"></textarea>
     <div class="buttons">
-      <button id="btn-polish" hidden title="Исправить явные ошибки распознавания второй моделью и разбить текст на абзацы по смыслу">Вычитать и разбить на абзацы</button>
       <button id="btn-copy">Копировать текст</button>
       <button id="btn-txt">Скачать .txt</button>
       <button id="btn-srt">Скачать .srt</button>
@@ -339,11 +352,10 @@ fetch(BASE + "/config").then(r => r.json()).then(d => {
   if (d.diarize != null) $("opt-diarize").checked = !!d.diarize;
   autoBatch = Math.max(1, Math.floor((d.cpu_count || 4) / 4));
   syncDeps();
-  // Кнопка постобработки видна, если на сервере включена вычитка моделью
-  // или разбивка на абзацы (или и то, и другое).
-  $("btn-polish").hidden = !(d.polish || d.paragraphs);
-  if (d.polish && d.polish_model) { $("btn-polish").title = "Вычитка ошибок моделью: " + d.polish_model; }
-  else if (d.paragraphs) { $("btn-polish").title = "Разбивка текста на абзацы"; }
+  // Галочки постобработки по умолчанию отражают настройки сервера
+  // (WHISPER_CORRECTION / WHISPER_PARAGRAPHS); их можно переопределить здесь.
+  $("opt-correction").checked = !!d.correction;
+  $("opt-paragraphs").checked = !!d.paragraphs;
 }).catch(() => {});
 
 // Постобработка расшифровки: вычитку ошибок выполняет вторая, небольшая LLM,
@@ -354,8 +366,6 @@ fetch(BASE + "/config").then(r => r.json()).then(d => {
 async function polishText() {
   const raw = resultEl.value;
   if (!raw.trim()) return;
-  const btn = $("btn-polish");
-  btn.disabled = true;
   cancelBtn.hidden = false;
   cancelBtn.textContent = "Отменить вычитку";
   polishCtrl = new AbortController();
@@ -366,7 +376,9 @@ async function polishText() {
     const resp = await fetch(BASE + "/polish", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text: raw }),
+      body: JSON.stringify({ text: raw,
+        llm: $("opt-correction").checked,
+        paragraphs: $("opt-paragraphs").checked }),
       signal: polishCtrl.signal,
     });
     if (!resp.ok || !resp.body) {
@@ -417,7 +429,6 @@ async function polishText() {
     if (err.name === "AbortError") statusEl.textContent = "Вычитка отменена";
     else showError(String(err));
   } finally {
-    btn.disabled = false;
     cancelBtn.hidden = true;
     polishCtrl = null;
   }
@@ -432,8 +443,6 @@ cancelBtn.addEventListener("click", () => {
   if (polishCtrl) { polishCtrl.abort(); polishCtrl = null; }
   else if (controller) controller.abort();
 });
-$("btn-polish").addEventListener("click", polishText);
-
 $("btn-copy").addEventListener("click", () => navigator.clipboard.writeText(resultEl.value));
 $("btn-txt").addEventListener("click", () => download(currentName + ".txt", resultEl.value));
 $("btn-srt").addEventListener("click", () => {
@@ -578,6 +587,9 @@ async function start(file) {
             + (total > 0 ? ` (RTF ${(wall / total).toFixed(2)})` : "");
           resultEl.value = buildResultText();
           resultWrap.hidden = false;
+          // Если включена хотя бы одна галочка постобработки - сразу
+          // запускаем её, не заставляя пользователя жать кнопку.
+          if ($("opt-correction").checked || $("opt-paragraphs").checked) polishText();
         }
       }
     }
@@ -585,7 +597,8 @@ async function start(file) {
     if (err.name === "AbortError") statusEl.textContent = "Отменено пользователем";
     else showError(String(err));
   }
-  cancelBtn.hidden = true;
+  // Кнопку отмены прячем, только если вычитка не пошла (иначе она нужна).
+  if (!polishCtrl) cancelBtn.hidden = true;
 }
 </script>
 </body>

@@ -32,10 +32,11 @@
                               (нужны для коротких строк субтитров; по умолчанию true)
 
 Постобработка расшифровки: вычитку явных ошибок распознавания выполняет
-вторая, небольшая LLM (эндпоинт /polish и кнопка «Вычитать и разбить на
-абзацы» в веб-интерфейсе), а разбивку на абзацы по смыслу - эвристика
+вторая, небольшая LLM (эндпоинт /polish, запускается автоматически по
+завершении распознавания, если включена галочка в интерфейсе), а разбивку
+на абзацы по смыслу - эвристика
 (она детерминированна и не зависит от размера модели).
-    WHISPER_POLISH         - true/false: вычитка ошибок второй LLM (по умолчанию true)
+    WHISPER_CORRECTION     - true/false: вычитка ошибок второй LLM (по умолчанию true)
     WHISPER_PARAGRAPHS     - true/false: разбивка текста на абзацы (по умолчанию true)
     WHISPER_POLISH_MODEL   - репозиторий Hugging Face с GGUF-моделью или путь
                              к локальному .gguf (по умолчанию
@@ -51,9 +52,11 @@ pyannote.audio (и torch) - см. README, раздел «Диаризация».
     WHISPER_DIARIZE       - true/false: выполнять ли диаризацию по умолчанию
                             (по умолчанию false)
     WHISPER_DIARIZE_MODEL - репозиторий Hugging Face с pipeline диаризации
-                            (по умолчанию pyannote/speaker-diarization-3.1;
-                            для gated-моделей нужен HF_TOKEN и принятые
-                            условия на странице модели)
+                            (по умолчанию pyannote-community/speaker-diarization-community-1 -
+                            открытое зеркало, скачивается без токена; можно
+                            поставить pyannote/speaker-diarization-3.1 - для
+                            неё нужны HF_TOKEN и принятые условия на странице
+                            модели)
 """
 import itertools
 import json
@@ -114,7 +117,7 @@ SHORT_LINES_DEFAULT = _env_bool("WHISPER_SHORT_LINES", True)
 # десетки токенов в секунду. Исправляет явные ошибки распознавания; абзацы
 # по смыслу добавляет эвристика ниже. Модель скачивается автоматически в кэш
 # Hugging Face при первом обращении к /polish.
-POLISH_ENABLED = _env_bool("WHISPER_POLISH", True)
+CORRECTION_ENABLED = _env_bool("WHISPER_CORRECTION", True)
 PARAGRAPHS_ENABLED = _env_bool("WHISPER_PARAGRAPHS", True)
 POLISH_MODEL = os.getenv("WHISPER_POLISH_MODEL", "unsloth/gemma-3-4b-it-GGUF").strip()
 POLISH_FILE = os.getenv("WHISPER_POLISH_FILE", "gemma-3-4b-it-Q4_K_M.gguf").strip()
@@ -128,8 +131,11 @@ POLISH_THREADS = max(1, int(os.getenv("WHISPER_POLISH_THREADS", str(os.cpu_count
 # требует установленных pyannote.audio и torch. По умолчанию выключена;
 # включается переменной окружения или query-параметром запроса (diarize).
 DIARIZE_ENABLED = _env_bool("WHISPER_DIARIZE", False)
+# По умолчанию - открытое зеркало (скачивается без токена и без принятия
+# условий на странице модели). Гейтед-оригинал pyannote/speaker-diarization-3.1
+# доступен через WHISPER_DIARIZE_MODEL + HF_TOKEN.
 DIARIZE_MODEL = os.getenv("WHISPER_DIARIZE_MODEL",
-                          "pyannote/speaker-diarization-3.1").strip()
+                          "pyannote-community/speaker-diarization-community-1").strip()
 
 
 def _auto_batch_size() -> int:
@@ -174,8 +180,8 @@ async def lifespan(app: FastAPI):
         pipeline = BatchedInferencePipeline(model)
         log.info("Модель Whisper %r загружена (%.1f с)", MODEL_SIZE, time.time() - t0)
     # Модель вычитки тоже скачивается в фоне при старте: когда пользователь
-    # нажмёт кнопку «Вычитать и разбить на абзацы», она обычно уже в кэше.
-    if POLISH_ENABLED and not _polish_is_local() \
+    # запустит вычитку сразу после распознавания, она обычно уже в кэше.
+    if CORRECTION_ENABLED and not _polish_is_local() \
             and not _hf_cached(POLISH_MODEL, POLISH_FILE):
         log.info("Модель для вычитки %s (%s) не найдена в локальном кэше - "
                  "начинается фоновое скачивание с Hugging Face...",
@@ -732,9 +738,9 @@ def get_config():
             "cond_prev": COND_PREV_DEFAULT,
             "short_lines": SHORT_LINES_DEFAULT,
             "batch_size": BATCH_SIZE_DEFAULT, "batch_size_env": BATCH_SIZE_ENV,
-            "polish": POLISH_ENABLED,
+            "correction": CORRECTION_ENABLED,
             "paragraphs": PARAGRAPHS_ENABLED,
-            "polish_model": POLISH_MODEL if POLISH_ENABLED else None,
+            "polish_model": POLISH_MODEL if CORRECTION_ENABLED else None,
             "language": LANGUAGE_DEFAULT,
             "diarize": DIARIZE_ENABLED,
             "diarize_model": DIARIZE_MODEL if DIARIZE_ENABLED else None,
@@ -745,15 +751,6 @@ def get_config():
 
 _llm = None
 _llm_lock = threading.Lock()
-
-# Фраза, добавляемая к системному промпту, если в тексте есть метки
-# говорящих (строки, начинающиеся с «Говорящий N:», - их вставляет
-# веб-интерфейс при включённой диаризации): модель должна сохранить их,
-# а не вычитать в обычный текст.
-POLISH_PROMPT_KEEP_LABELS = (
-    " В тексте встречаются метки вида Говорящий N: - сохраняй их без "
-    "изменений в начале соответствующих абзацев; это служебная разметка, а не "
-    "ошибка распознавания.")
 
 POLISH_SYSTEM_PROMPT = (
     "Ты - корректор расшифровок устной речи. Тебе присылают сырой текст, "
@@ -786,6 +783,31 @@ _PARA_ENUM = re.compile(
 # текст при включённой диаризации. Смена говорящего - естественный
 # разделитель абзацев: каждая реплика нового голоса - новый абзац.
 _PARA_SPEAKER = re.compile(r"^\s*говорящий\s*\d+\s*:", re.IGNORECASE)
+
+# Та же метка, но с захватом номера и только в начале строки: по ней
+# /polish разбирает текст на блоки говорящих до вычитки (см. _split_speaker_blocks).
+_SPEAKER_LABEL_LINE = re.compile(r"^\s*говорящий\s*(\d+)\s*:", re.IGNORECASE | re.MULTILINE)
+
+
+def _split_speaker_blocks(text: str) -> list:
+    """Разбирает текст на блоки по меткам говорящих («Говорящий N:»).
+
+    Возвращает список (номер_или_None, текст_блока): None - для текста до
+    первой метки. Метки удаляются из тел блоков: вычитка видит только связный
+    текст реплик и не может ни потерять, ни склеить метку - её приклеят
+    обратно детерминированно, уже после вычитки. Если меток в тексте нет,
+    возвращается [(None, весь_текст)] - поведение как раньше.
+    """
+    parts = _SPEAKER_LABEL_LINE.split(text)
+    blocks = []
+    head = parts[0].strip()
+    if head:
+        blocks.append((None, head))
+    for i in range(1, len(parts) - 1, 2):
+        body = parts[i + 1].strip()
+        if body:
+            blocks.append((parts[i], body))
+    return blocks or [(None, "")]
 
 
 # Для split нужен шаблон с захватывающей группой: re.split иначе выбрасывает
@@ -1119,7 +1141,7 @@ async def polish(request: Request):
 
     Тело запроса: JSON {"text": "...", "llm": bool?, "paragraphs": bool?}.
     Поля llm/paragraphs переопределяют серверные настройки по умолчанию
-    (WHISPER_POLISH / WHISPER_PARAGRAPHS). Ответ - NDJSON-поток в том же
+    (WHISPER_CORRECTION / WHISPER_PARAGRAPHS). Ответ - NDJSON-поток в том же
     духе, что и /stream: строка info с числом фрагментов, затем фрагменты
     по мере готовности, затем done.
     """
@@ -1130,23 +1152,35 @@ async def polish(request: Request):
     text = body.get("text", "").strip() if isinstance(body, dict) else ""
     if not text:
         raise HTTPException(status_code=400, detail="пустой текст")
-    use_llm = POLISH_ENABLED if not isinstance(body, dict) or body.get("llm") is None \
+    use_llm = CORRECTION_ENABLED if not isinstance(body, dict) or body.get("llm") is None \
         else bool(body.get("llm"))
     use_par = PARAGRAPHS_ENABLED if not isinstance(body, dict) or body.get("paragraphs") is None \
         else bool(body.get("paragraphs"))
     if not use_llm and not use_par:
         raise HTTPException(status_code=404, detail="постобработка отключена "
-                            "(WHISPER_POLISH=false и WHISPER_PARAGRAPHS=false)")
+                            "(WHISPER_CORRECTION=false и WHISPER_PARAGRAPHS=false)")
 
     def generate():
         try:
-            chunks = _split_chunks(text, POLISH_CHUNK_WORDS) if use_llm else [text]
+            # Текст разбирается на блоки говорящих ЕЩЁ ДО вычитки: каждая
+            # реплика обрабатывается отдельно, а метку «Говорящий N:» сервер
+            # приклеит обратно сам. Так разделение по голосам структурно
+            # защищено от вычитки - маленькая модель не сможет склеить или
+            # потерять метки, даже если очень захочет.
+            blocks = _split_speaker_blocks(text)
+            block_chunks = []
+            total_chunks = 0
+            for _num, body in blocks:
+                chs = _split_chunks(body, POLISH_CHUNK_WORDS) if use_llm else [body]
+                block_chunks.append(chs)
+                total_chunks += len(chs)
             # Строку info отдаём СНАЧАЛА - до загрузки LLM: при первом запуске
             # модель постобработки (~2.5 ГБ) скачивается с HF, и если бы сервер
             # молчал всё это время, браузер мог бы оборвать соединение. Заодно
             # клиент сразу видит, сколько фрагментов его ждёт.
-            yield _ndjson({"type": "info", "chunks": len(chunks),
-                          "llm": use_llm, "paragraphs": use_par})
+            yield _ndjson({"type": "info", "chunks": total_chunks,
+                          "llm": use_llm, "paragraphs": use_par,
+                          "speakers": len([b for b in blocks if b[0] is not None])})
             if use_llm:
                 # При первом запуске модель вычитки (~2.5 ГБ) скачивается: пока
                 # она качается, отдаём ход загрузки - эти строки заодно
@@ -1156,29 +1190,33 @@ async def polish(request: Request):
                     for line in _download_lines(state, "polish", POLISH_FILE):
                         yield line
             llm = _get_llm() if use_llm else None
-            # Если в тексте есть метки говорящих (диаризация), просим модель
-            # сохранить их - иначе вычитка может превратить их в обычный текст.
-            sys_prompt = POLISH_SYSTEM_PROMPT
-            if any(_PARA_SPEAKER.match(line) for line in text.splitlines()):
-                sys_prompt += POLISH_PROMPT_KEEP_LABELS
-            pieces = []
-            for i, chunk in enumerate(chunks):
-                if use_llm:
-                    resp = llm.create_chat_completion(
-                        messages=[{"role": "system", "content": sys_prompt},
-                                  {"role": "user", "content": chunk}],
-                        temperature=0.2, max_tokens=4096)
-                    piece = resp["choices"][0]["message"]["content"].strip()
-                else:
-                    piece = chunk.strip()
-                pieces.append(piece)
-                yield _ndjson({"type": "chunk", "index": i, "text": piece})
-            # Эвристику абзацев применяем ОДИН РАЗ к склеенному тексту:
+            assembled = []
+            i = 0
+            for (num, _body), chs in zip(blocks, block_chunks):
+                texts = []
+                for chunk in chs:
+                    if use_llm:
+                        resp = llm.create_chat_completion(
+                            messages=[{"role": "system", "content": POLISH_SYSTEM_PROMPT},
+                                      {"role": "user", "content": chunk}],
+                            temperature=0.2, max_tokens=4096)
+                        piece = resp["choices"][0]["message"]["content"].strip()
+                    else:
+                        piece = chunk.strip()
+                    texts.append(piece)
+                    yield _ndjson({"type": "chunk", "index": i, "text": piece})
+                    i += 1
+                block_text = " ".join(texts).strip()
+                if num is not None:
+                    block_text = f"Говорящий {num}: {block_text}"
+                assembled.append(block_text)
+            # Эвристику абзацев применяем ОДИН РАЗ к собранному тексту:
             # тогда границы абзацев считаются глобально и абзац может
             # свободно течь через любую границу кусков, а не обрываться на ней.
+            full = "\n\n".join(assembled)
             if use_par:
-                final = _heuristic_paragraphs(" ".join(pieces))
-                yield _ndjson({"type": "final", "text": final})
+                full = _heuristic_paragraphs(full)
+            yield _ndjson({"type": "final", "text": full})
             yield _ndjson({"type": "done"})
         except Exception as exc:
             yield _ndjson({"type": "error", "detail": f"{exc.__class__.__name__}: {exc}"})
@@ -1333,7 +1371,11 @@ async def stream(file: UploadFile = File(...), language: Optional[str] = None,
             yield _ndjson({"type": "error",
                            "detail": f"{exc.__class__.__name__}: {exc}"})
         finally:
-            diar_done.wait()
+            # Ждём диаризацию, только если она реально запускалась: иначе
+            # событие никогда не установится и генератор (а с ним и
+            # соединение) повиснет навсегда.
+            if do_diar:
+                diar_done.wait()
             _cleanup(path)
 
     return StreamingResponse(generate(), media_type="application/x-ndjson",

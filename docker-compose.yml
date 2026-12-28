@@ -14,11 +14,12 @@ services:
       WHISPER_DEVICE: cpu
       WHISPER_COMPUTE: int8
       WHISPER_BATCH_SIZE: auto  # auto = потоки ЦП // 4; можно число или off
-      WHISPER_POLISH: "true"       # вычитка ошибок второй моделью; false - выключить
+      WHISPER_CORRECTION: "true"   # вычитка ошибок второй моделью; false - выключить
       WHISPER_PARAGRAPHS: "true"   # разбивка на абзацы; false - сплошной текст
       WHISPER_DIARIZE: "false"     # диаризация по умолчанию; true требует WITH_DIARIZE=true при сборке
-      # WHISPER_DIARIZE_MODEL: ""  # модель диаризации: pyannote/speaker-diarization-3.1 (gated,
-                                   # нужен HF_TOKEN) или pyannote-community/speaker-diarization-community-1 (без токена)
+      # WHISPER_DIARIZE_MODEL: ""  # модель диаризации; по умолчанию открытая pyannote-community/
+                                   # speaker-diarization-community-1 (без токена). Для оригинала
+                                   # pyannote/speaker-diarization-3.1 нужны принятые условия и HF_TOKEN
     volumes:
       - models:/models        # кэш моделей HF: переживает пересборку контейнера
     restart: unless-stopped
