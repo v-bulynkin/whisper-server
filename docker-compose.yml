@@ -1,6 +1,9 @@
 services:
   whisper:
-    build: .
+    build:
+      context: .
+      args:
+        WITH_DIARIZE: "false"  # "true" - образ с диаризацией (torch + pyannote, образ заметно больше)
     image: whisper-server
     container_name: whisper-server
     ports:
@@ -13,6 +16,9 @@ services:
       WHISPER_BATCH_SIZE: auto  # auto = потоки ЦП // 4; можно число или off
       WHISPER_POLISH: "true"       # вычитка ошибок второй моделью; false - выключить
       WHISPER_PARAGRAPHS: "true"   # разбивка на абзацы; false - сплошной текст
+      WHISPER_DIARIZE: "false"     # диаризация по умолчанию; true требует WITH_DIARIZE=true при сборке
+      # WHISPER_DIARIZE_MODEL: ""  # модель диаризации: pyannote/speaker-diarization-3.1 (gated,
+                                   # нужен HF_TOKEN) или pyannote-community/speaker-diarization-community-1 (без токена)
     volumes:
       - models:/models        # кэш моделей HF: переживает пересборку контейнера
     restart: unless-stopped

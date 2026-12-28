@@ -1,0 +1,19 @@
+# Диаризация (разделение расшифровки по голосам) - опциональная функция.
+# Ставится отдельно от requirements.txt: torch - большой пакет, большинству
+# пользователей он не нужен. Включение: WHISPER_DIARIZE=true (или query-
+# параметр diarize=true у /stream и /transcribe).
+#
+# ВНИМАНИЕ (Linux/Docker): torch из PyPI тянет CUDA-зависимости (~3 ГБ),
+# которые на CPU-машине бесполезны. Ставьте CPU-сборку из официального
+# индекса PyTorch:
+#     pip install torch torchaudio --index-url https://download.pytorch.org/whl/cpu
+#     pip install pyannote.audio
+# (в Dockerfile это уже учтено: сборка с --build-arg WITH_DIARIZE=true).
+#
+# Модели диаризации по умолчанию (pyannote/speaker-diarization-3.1) закрыты
+# (gated): нужен HF_TOKEN и принятые условия на странице модели. Есть также
+# открытое зеркало без токена: WHISPER_DIARIZE_MODEL=pyannote-community/
+# speaker-diarization-community-1 - подробнее в README.
+pyannote.audio
+torch
+torchaudio

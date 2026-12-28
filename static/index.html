@@ -61,6 +61,15 @@
       здесь принудительно (ru, en и т. д., см. <a href="https://whisper-api.com/docs/languages/">список кодов языков</a>).</p>
     </div>
     <div class="opt">
+      <label><input type="checkbox" id="opt-diarize"> <strong>Разделять запись по голосам (диаризация)</strong></label>
+      <p>Дополнительная модель определяет, кто из говорящих звучит в записи:
+      в итоговом тексте каждая смена голоса начинается с нового абзаца с
+      меткой «Говорящий N:». Обработка занимает заметно больше времени -
+      на процессоре диаризация сопоставима по длительности с самим
+      распознаванием. Галочка включена по умолчанию, если сервер настроен
+      на диаризацию (см. README).</p>
+    </div>
+    <div class="opt">
       <label><input type="checkbox" id="opt-vad" checked> <strong>Разбивать запись по паузам</strong></label>
       <p>Программа сама находит в записи паузы, убирает тишину и делит её на
       отрезки. Включено по умолчанию и подходит почти всегда; выключать смысла
@@ -133,6 +142,36 @@ const drop = $("drop"), fileInput = $("file"), segmentsEl = $("segments"),
 
 let controller = null, polishCtrl = null, currentName = "audio", segments = [], allWords = [],
     shortMode = false, liveCur = null, baseStatus = "", passiveDownload = false;
+
+// Собирает итоговый текст. Если была диаризация и голосов >= 2, каждая
+// смена говорящего начинается с нового абзаца с меткой «Говорящий N:»
+// (нумерация с 1 - как привычно человеку). Фрагменты с неизвестным
+// говорящим приклеиваются к текущему абзацу; фрагменты до первого
+// размеченного - отдельный абзац в начале.
+function buildResultText() {
+  const uniq = new Set();
+  for (const s of segments) if (s.speaker != null) uniq.add(s.speaker);
+  if (uniq.size < 2) return segments.map(s => s.text.trim()).join(" ");
+  const groups = [];            // { sp, parts: [] }
+  const head = [];             // фрагменты до первого размеченного говорящего
+  let curG = null;
+  for (const s of segments) {
+    const t = (s.text || "").trim();
+    if (!t) continue;
+    const sp = s.speaker;
+    if (sp == null) {
+      if (curG) curG.parts.push(t); else head.push(t);
+    } else if (sp !== (curG ? curG.sp : null)) {
+      curG = { sp, parts: [t] };
+      groups.push(curG);
+    } else {
+      curG.parts.push(t);
+    }
+  }
+  const out = groups.map(g => `Говорящий ${g.sp + 1}: ${g.parts.join(" ")}`);
+  if (head.length) out.unshift(head.join(" "));
+  return out.join("\n\n");
+}
 
 // Собирает из пословных таймстемпов короткие субтитные строки: новая строка
 // начинается после [.!?…] и при превышении maxChars. Так строки получаются
@@ -297,6 +336,7 @@ fetch(BASE + "/config").then(r => r.json()).then(d => {
   $("opt-batch").value = d.batch_size_env || d.batch_size;
   $("opt-short-lines").checked = !!d.short_lines;
   $("opt-language").value = d.language || "auto";
+  if (d.diarize != null) $("opt-diarize").checked = !!d.diarize;
   autoBatch = Math.max(1, Math.floor((d.cpu_count || 4) / 4));
   syncDeps();
   // Кнопка постобработки видна, если на сервере включена вычитка моделью
@@ -474,6 +514,7 @@ async function start(file) {
     cond_prev: $("opt-cond-prev").checked ? "true" : "false",
     batch_size: $("opt-batch").value.trim() || "auto",
     words: $("opt-short-lines").checked ? "true" : "false",
+    diarize: $("opt-diarize").checked ? "true" : "false",
   });
   let resp;
   try {
@@ -518,6 +559,14 @@ async function start(file) {
           }
           setProgress(msg.end, total);
           statusEl.textContent = baseStatus + ` | распознано ${fmt(msg.end)} из ${fmt(total)}`;
+        } else if (msg.type === "diarize") {
+          if (msg.status === "error") showError("Диаризация не выполнена: " + msg.detail);
+          else statusEl.textContent = baseStatus + " | диаризация: распределение по голосам...";
+        } else if (msg.type === "speakers") {
+          (msg.assignments || []).forEach((sp, i) => { if (segments[i]) segments[i].speaker = sp; });
+          statusEl.textContent = baseStatus + (msg.speakers >= 2
+            ? ` | диаризация: голосов ${msg.speakers}`
+            : " | диаризация: различим только один голос");
         } else if (msg.type === "error") {
           showError(msg.detail);
         } else if (msg.type === "done") {
@@ -527,7 +576,7 @@ async function start(file) {
           const shown = shortMode ? segmentsEl.childElementCount : segments.length;
           statusEl.textContent = `Готово: ${shortMode ? "строк" : "сегментов"} ${shown}, аудио ${total.toFixed(1)} с, заняло ${wall.toFixed(1)} с`
             + (total > 0 ? ` (RTF ${(wall / total).toFixed(2)})` : "");
-          resultEl.value = segments.map(s => s.text.trim()).join(" ");
+          resultEl.value = buildResultText();
           resultWrap.hidden = false;
         }
       }

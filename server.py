@@ -45,6 +45,15 @@
     WHISPER_POLISH_CHUNK   - максимальный размер куска текста в знаках, подаваемого
                              LLM за один раз (по умолчанию 5000)
     WHISPER_POLISH_THREADS - число потоков ЦП для llama.cpp (по умолчанию все)
+
+Диаризация (разделение по голосам, опционально): требуется пакет
+pyannote.audio (и torch) - см. README, раздел «Диаризация».
+    WHISPER_DIARIZE       - true/false: выполнять ли диаризацию по умолчанию
+                            (по умолчанию false)
+    WHISPER_DIARIZE_MODEL - репозиторий Hugging Face с pipeline диаризации
+                            (по умолчанию pyannote/speaker-diarization-3.1;
+                            для gated-моделей нужен HF_TOKEN и принятые
+                            условия на странице модели)
 """
 import itertools
 import json
@@ -114,6 +123,13 @@ POLISH_FILE = os.getenv("WHISPER_POLISH_FILE", "gemma-3-4b-it-Q4_K_M.gguf").stri
 # предложения. Переопределяется через WHISPER_POLISH_CHUNK.
 POLISH_CHUNK_WORDS = max(50, int(os.getenv("WHISPER_POLISH_CHUNK", "450")))
 POLISH_THREADS = max(1, int(os.getenv("WHISPER_POLISH_THREADS", str(os.cpu_count() or 4))))
+
+# Диаризация (разделение реплик по голосам) - опциональная функция:
+# требует установленных pyannote.audio и torch. По умолчанию выключена;
+# включается переменной окружения или query-параметром запроса (diarize).
+DIARIZE_ENABLED = _env_bool("WHISPER_DIARIZE", False)
+DIARIZE_MODEL = os.getenv("WHISPER_DIARIZE_MODEL",
+                          "pyannote/speaker-diarization-3.1").strip()
 
 
 def _auto_batch_size() -> int:
@@ -644,10 +660,18 @@ def _word_list(seg) -> list:
     return [{"start": w.start, "end": w.end, "word": w.word} for w in (seg.words or [])]
 
 
-async def _transcribe(file: UploadFile, language: Optional[str], batch_size: int, words: bool, **model_kwargs) -> dict:
+async def _transcribe(file: UploadFile, language: Optional[str], batch_size: int, words: bool,
+                      diarize: bool = False, **model_kwargs) -> dict:
     language = _resolve_language(language)
     if model is None:
         raise HTTPException(status_code=503, detail=_model_unavailable_detail())
+    if diarize and _diarize_pipeline is None:
+        # Пайплайн диаризации грузится при первом таком запросе; ошибка загрузки
+        # (нет пакетов, закрытая модель) - 503 с понятным объяснением.
+        try:
+            _get_diarize_pipeline()
+        except _DiarizeUnavailable as e:
+            raise HTTPException(status_code=503, detail=str(e))
     path = await _save_upload(file)
     try:
         if batch_size > 1:
@@ -663,9 +687,23 @@ async def _transcribe(file: UploadFile, language: Optional[str], batch_size: int
             collected.append(entry)
         text = " ".join(e["text"].strip() for e in collected)
         result = {"text": text, "language": info.language, "duration": info.duration}
-        if words:
+        if diarize:
+            # Диаризация выполняется после распознавания: у эндпоинта нет
+            # стриминга, время обработки удваивается - см. README.
+            try:
+                turns = _run_diarization(path)
+            except _DiarizeUnavailable as e:
+                raise HTTPException(status_code=503, detail=str(e))
+            speakers = _assign_speakers(collected, turns)
+            for entry, sp in zip(collected, speakers):
+                entry["speaker"] = sp
+            result["segments"] = collected
+            result["speakers"] = len({sp for sp in speakers if sp is not None})
+        elif words:
             result["segments"] = collected
         return result
+    except HTTPException:
+        raise
     except Exception as exc:
         # Нераспознанный формат/битый файл - отдаём 400, а не 500.
         raise HTTPException(status_code=400,
@@ -698,6 +736,8 @@ def get_config():
             "paragraphs": PARAGRAPHS_ENABLED,
             "polish_model": POLISH_MODEL if POLISH_ENABLED else None,
             "language": LANGUAGE_DEFAULT,
+            "diarize": DIARIZE_ENABLED,
+            "diarize_model": DIARIZE_MODEL if DIARIZE_ENABLED else None,
             "cpu_count": os.cpu_count()}
 
 
@@ -705,6 +745,15 @@ def get_config():
 
 _llm = None
 _llm_lock = threading.Lock()
+
+# Фраза, добавляемая к системному промпту, если в тексте есть метки
+# говорящих (строки, начинающиеся с «Говорящий N:», - их вставляет
+# веб-интерфейс при включённой диаризации): модель должна сохранить их,
+# а не вычитать в обычный текст.
+POLISH_PROMPT_KEEP_LABELS = (
+    " В тексте встречаются метки вида Говорящий N: - сохраняй их без "
+    "изменений в начале соответствующих абзацев; это служебная разметка, а не "
+    "ошибка распознавания.")
 
 POLISH_SYSTEM_PROMPT = (
     "Ты - корректор расшифровок устной речи. Тебе присылают сырой текст, "
@@ -733,6 +782,11 @@ _PARA_ENUM = re.compile(
     r"(перв|втор|трет|четв[ёе]рт|пят|шест|седьм|восьм|девят|десят|"
     r"одиннадцат|двенадцат|тринадцат)\w+", re.IGNORECASE)
 
+# Метки говорящих («Говорящий 1:"), которые веб-интерфейс вставляет в
+# текст при включённой диаризации. Смена говорящего - естественный
+# разделитель абзацев: каждая реплика нового голоса - новый абзац.
+_PARA_SPEAKER = re.compile(r"^\s*говорящий\s*\d+\s*:", re.IGNORECASE)
+
 
 # Для split нужен шаблон с захватывающей группой: re.split иначе выбрасывает
 # сами разделители (точки!) вместе с пробелами.
@@ -756,7 +810,8 @@ def _heuristic_paragraphs(text: str, max_chars: int = 800,
 
     Предложения группируются в абзацы по смыслу: новый абзац начинается
     с маркеров смены темы («Во-первых», «Итак», «Что касается"...), 
-    нумерованных заголовков («История вторая», «Пункт третий"...) или 
+    нумерованных заголовков («История вторая», «Пункт третий"...), 
+    меток говорящих («Говорящий 1:" - диаризация) или 
     когда текущий разрастается больше max_sentences предложений /
     max_chars знаков. Работает детерминированно и мгновенно.
     """
@@ -766,6 +821,7 @@ def _heuristic_paragraphs(text: str, max_chars: int = 800,
     paras, cur, cur_chars = [], [], 0
     for s in sentences:
         if cur and (_PARA_BREAK.match(s) or _PARA_ENUM.match(s)
+                    or _PARA_SPEAKER.match(s)
                     or len(cur) >= max_sentences
                     or cur_chars + len(s) + 1 > max_chars):
             paras.append(" ".join(cur))
@@ -837,6 +893,182 @@ def _get_llm():
                 _llm = Llama(model_path=str(path), n_ctx=8192,
                              n_threads=POLISH_THREADS, verbose=False)
     return _llm
+
+
+# ---------- диаризация (разделение по голосам, опционально) ----------
+#
+# Диаризацию выполняет pyannote.audio (пакет НЕ входит в основные
+# зависимости - см. README). Пайплайн грузится лениво при первом запросе
+# с диаризацией; результат - список «ходов» (turns): кто и когда говорил.
+# Каждому сегменту Whisper назначается говорящий с максимальным пересечением
+# по времени; при отсутствии пересечения говорящий остаётся неизвестным.
+
+_diarize_pipeline = None
+_diarize_load_lock = threading.Lock()
+_diarize_run_lock = threading.Lock()
+
+
+class _DiarizeUnavailable(Exception):
+    """Диаризация недоступна: нет пакетов или нет доступа к модели.
+
+    Исключение несёт готовое человекочитаемое объяснение - вызывающая
+    сторона превращает его в 503 или строку ошибки NDJSON.
+    """
+
+
+def _diarize_load_error(e: BaseException) -> str:
+    """Понятное объяснение неудачной загрузки модели диаризации."""
+    msg = str(e).lower()
+    if "gated" in msg or "401" in msg or "403" in msg or "restricted" in msg:
+        return (f"нет доступа к модели диаризации {DIARIZE_MODEL}: она закрыта (gated). "
+                f"Примите условия на странице модели на Hugging Face "
+                f"(и на страницах вспомогательных моделей, на которые ссылается её конфиг - "
+                f"см. текст ошибки), создайте токен на https://hf.co/settings/tokens "
+                f"и запустите сервер с переменной окружения HF_TOKEN=hf_...")
+    return f"не удалось загрузить модель диаризации {DIARIZE_MODEL}: {e.__class__.__name__}: {e}"
+
+
+def _get_diarize_pipeline():
+    """Ленивая загрузка пайплайна pyannote: один раз, под блокировкой."""
+    global _diarize_pipeline
+    if _diarize_pipeline is not None:
+        return _diarize_pipeline
+    with _diarize_load_lock:
+        if _diarize_pipeline is None:
+            try:
+                from pyannote.audio import Pipeline
+            except ImportError:
+                raise _DiarizeUnavailable(
+                    "не установлена библиотека диаризации: "
+                    "pip install pyannote.audio torch torchaudio "
+                    "(на Linux torch из PyPI тянет CUDA-зависимости ~3 ГБ - берите "
+                    "CPU-сборку: pip install torch torchaudio "
+                    "--index-url https://download.pytorch.org/whl/cpu)")
+            try:
+                t0 = time.time()
+                _diarize_pipeline = Pipeline.from_pretrained(DIARIZE_MODEL)
+                log.info("Модель диаризации %r загружена (%.1f с)",
+                        DIARIZE_MODEL, time.time() - t0)
+            except Exception as e:
+                raise _DiarizeUnavailable(_diarize_load_error(e))
+    return _diarize_pipeline
+
+
+def _decode_audio_16k_mono(path: str):
+    """Декодирует аудио в mono 16 кГц float32 через PyAV.
+
+    PyAV уже зависимость проекта и понимает любой формат, который тянет
+    FFmpeg (webm/opus, mkv, mp4...); полагаться на декодер pyannote
+    (torchcodec/torchaudio) не стоит - он может не понять opus в webm.
+    """
+    import av
+    import numpy as np
+    container = av.open(path)
+    try:
+        if not container.streams.audio:
+            return np.zeros(0, dtype=np.float32)
+        resampler = av.AudioResampler(format="flt", layout="mono", rate=16000)
+        chunks = []
+        for frame in container.decode(audio=0):
+            for rf in resampler.resample(frame):
+                chunks.append(rf.to_ndarray().reshape(-1))
+        for rf in resampler.resample(None):  # сброс: остаток из ресемплера
+            chunks.append(rf.to_ndarray().reshape(-1))
+    finally:
+        container.close()
+    if not chunks:
+        return np.zeros(0, dtype=np.float32)
+    return np.concatenate(chunks)
+
+
+def _run_diarization(path: str) -> list:
+    """Возвращает «ходы» диаризации: список (start, end, speaker_index).
+
+    Индексы говорящих (0, 1, 2...) присваиваются по порядку первого
+    появления в таймлайне. Пайплайн вызывается под блокировкой - параллельные
+    запросы сериализуются (вызов не thread-safe гарантированно).
+    """
+    import torch
+    pipe = _get_diarize_pipeline()
+    x = _decode_audio_16k_mono(path)
+    if x.size == 0:
+        return []
+    with _diarize_run_lock:
+        out = pipe({"waveform": torch.from_numpy(x).unsqueeze(0),
+                    "sample_rate": 16000})
+    # pyannote.audio 4.x возвращает DiarizeOutput (нужен атрибут
+    # exclusive_speaker_diarization - без наложения голосов), 3.x - Annotation.
+    ann = getattr(out, "exclusive_speaker_diarization", None)
+    if ann is None:
+        ann = out
+    turns = []
+    for seg, _, label in ann.itertracks(yield_label=True):
+        turns.append((float(seg.start), float(seg.end), str(label)))
+    turns.sort(key=lambda t: t[0])
+    return turns
+
+
+def _speaker_indices(turns: list) -> dict:
+    """Метка говорящего pyannote (SPEAKER_00...) -> номер 0, 1, 2...
+
+    Нумерация по порядку первого появления в таймлайне (ходы уже отсорти
+    по времени), а не по алфавиту - так «Говорящий 1» в тексте всегда тот,
+    кто заговорил первым.
+    """
+    order = []
+    for _, _, lab in turns:
+        if lab not in order:
+            order.append(lab)
+    return {lab: i for i, lab in enumerate(order)}
+
+
+def _assign_speakers(segments: list, turns: list) -> list:
+    """Назначение говорящих сегментам Whisper: список индексов или None.
+
+    Сегменту назначается говорящий с максимальным пересечением по времени;
+    если пересечения нет (тишина, музыка, наложение голосов) - None.
+    """
+    if not turns:
+        return [None] * len(segments)
+    idx_of = _speaker_indices(turns)
+    # Слитые непересекающиеся интервалы на каждого говорящего
+    per: dict = {}
+    for s, e, lab in turns:
+        per.setdefault(idx_of[lab], []).append((s, e))
+    merged: dict = {}
+    for sp, ivs in per.items():
+        ivs.sort()
+        m = []
+        for s, e in ivs:
+            if m and s <= m[-1][1]:
+                if e > m[-1][1]:
+                    m[-1] = (m[-1][0], e)
+            else:
+                m.append((s, e))
+        merged[sp] = m
+    starts = {sp: [iv[0] for iv in ivs] for sp, ivs in merged.items()}
+    ends = {sp: [iv[1] for iv in ivs] for sp, ivs in merged.items()}
+    import bisect
+    result = []
+    for seg in segments:
+        s0, s1 = float(seg["start"]), float(seg["end"])
+        best_sp, best_ov = None, 0.0
+        if s1 > s0:
+            for sp, ivs in merged.items():
+                # Интервалы отсортианы и не пересекаются, значит отсортированы
+                # и по концу: бисектом отсекаем все, что закончилось до s0.
+                i = bisect.bisect_right(ends[sp], s0)
+                ov = 0.0
+                st = starts[sp]
+                while i < len(ivs) and st[i] < s1:
+                    a = s0 if st[i] < s0 else st[i]
+                    b = s1 if ivs[i][1] > s1 else ivs[i][1]
+                    ov += b - a
+                    i += 1
+                if ov > best_ov:
+                    best_sp, best_ov = sp, ov
+        result.append(best_sp)
+    return result
 
 
 _SENT_END = re.compile(r"[.!?…](?:[\"'»)]+)?\s+")
@@ -924,11 +1156,16 @@ async def polish(request: Request):
                     for line in _download_lines(state, "polish", POLISH_FILE):
                         yield line
             llm = _get_llm() if use_llm else None
+            # Если в тексте есть метки говорящих (диаризация), просим модель
+            # сохранить их - иначе вычитка может превратить их в обычный текст.
+            sys_prompt = POLISH_SYSTEM_PROMPT
+            if any(_PARA_SPEAKER.match(line) for line in text.splitlines()):
+                sys_prompt += POLISH_PROMPT_KEEP_LABELS
             pieces = []
             for i, chunk in enumerate(chunks):
                 if use_llm:
                     resp = llm.create_chat_completion(
-                        messages=[{"role": "system", "content": POLISH_SYSTEM_PROMPT},
+                        messages=[{"role": "system", "content": sys_prompt},
                                   {"role": "user", "content": chunk}],
                         temperature=0.2, max_tokens=4096)
                     piece = resp["choices"][0]["message"]["content"].strip()
@@ -955,10 +1192,13 @@ async def transcribe(file: UploadFile = File(...), language: Optional[str] = Non
                      vad: bool = VAD_DEFAULT, min_silence_ms: int = MIN_SILENCE_MS_DEFAULT,
                      cond_prev: bool = COND_PREV_DEFAULT,
                      batch_size: Optional[str] = None,
-                     words: bool = SHORT_LINES_DEFAULT):
+                     words: bool = SHORT_LINES_DEFAULT,
+                     diarize: Optional[bool] = None):
     """Простой эндпоинт: multipart-заголовок с файлом, язык можно не указывать."""
     bs = _resolve_batch_size(batch_size)
-    return await _transcribe(file, language, bs, words, **_model_params(vad, min_silence_ms, cond_prev, words))
+    return await _transcribe(file, language, bs, words,
+                             diarize=DIARIZE_ENABLED if diarize is None else diarize,
+                             **_model_params(vad, min_silence_ms, cond_prev, words))
 
 
 @app.post(BASE_PATH + "/v1/audio/transcriptions")
@@ -1002,20 +1242,51 @@ async def stream(file: UploadFile = File(...), language: Optional[str] = None,
                  vad: bool = VAD_DEFAULT, min_silence_ms: int = MIN_SILENCE_MS_DEFAULT,
                  cond_prev: bool = COND_PREV_DEFAULT,
                  batch_size: Optional[str] = None,
-                 words: bool = SHORT_LINES_DEFAULT):
+                 words: bool = SHORT_LINES_DEFAULT,
+                 diarize: Optional[bool] = None):
     """Стриминг расшифровки в NDJSON: строка info, затем сегменты по мере
     готовности, затем done. Формат позволяет показывать прогресс в браузере.
 
     Если модель ещё не загружена (скачивается при первом запуске), поток
     сначала отдаёт строки download с ходом загрузки - соединение остаётся
     живым, а пользователь видит прогресс вместо ошибки или таймаута.
+
+    С diarize=true диаризация выполняется параллельно с распознаванием
+    (в фоновом потоке): пока она идёт, каждые ~2 с отдаётся строка
+    {"type":"diarize","status":"running"} - это heartbeat для реверс-прокси;
+    после распознавания поток дожидается результата и отдаёт строку
+    {"type":"speakers",...} с говорящим для каждого сегмента. Ошибка
+    диаризации (не установлены пакеты, закрытая модель) отдаётся строкой
+    status=error и НЕ прерывает распознавание.
     """
     language = _resolve_language(language)
+    do_diar = DIARIZE_ENABLED if diarize is None else diarize
     path = await _save_upload(file)
     bs = _resolve_batch_size(batch_size)
     model_kwargs = _model_params(vad, min_silence_ms, cond_prev, words)
 
+    # Диаризация в фоновом потоке: идёт параллельно с распознаванием, а не
+    # после него - на CPU обе операции дороги, последовательный прогон
+    # удвоил бы время. Результат складывается в diar_holder.
+    diar_done = threading.Event()
+    diar_holder: dict = {}
+
+    def _diar_worker():
+        try:
+            diar_holder["turns"] = _run_diarization(path)
+        except _DiarizeUnavailable as e:
+            diar_holder["error"] = str(e)
+        except Exception as e:
+            diar_holder["error"] = f"{e.__class__.__name__}: {e}"
+        finally:
+            diar_done.set()
+
+    if do_diar:
+        threading.Thread(target=_diar_worker, daemon=True,
+                         name="diarize").start()
+
     def generate():
+        last_hb = 0.0
         try:
             # Ждём загрузки модели, отдавая ход скачивания (это же -
             # heartbeat для реверс-прокси).
@@ -1030,17 +1301,39 @@ async def stream(file: UploadFile = File(...), language: Optional[str] = None,
                            "language": info.language,
                            "language_probability": info.language_probability,
                            "model": MODEL_SIZE})
+            seg_times = []
             for seg in segments:
                 entry = {"type": "segment", "start": seg.start, "end": seg.end,
                          "text": seg.text}
                 if words:
                     entry["words"] = _word_list(seg)
+                seg_times.append((float(seg.start), float(seg.end)))
                 yield _ndjson(entry)
+                # Пока диаризация ещё идёт, отдаём heartbeat каждые ~2 с,
+                # чтобы реверс-прокси не разорвал простаивающее соединение.
+                if do_diar and not diar_done.is_set() \
+                        and time.time() - last_hb >= DOWNLOAD_POLL_SEC:
+                    yield _ndjson({"type": "diarize", "status": "running"})
+                    last_hb = time.time()
+            if do_diar:
+                while not diar_done.wait(DOWNLOAD_POLL_SEC):
+                    yield _ndjson({"type": "diarize", "status": "running"})
+                if diar_holder.get("error"):
+                    yield _ndjson({"type": "diarize", "status": "error",
+                                   "detail": diar_holder["error"]})
+                else:
+                    speakers = _assign_speakers(
+                        [{"start": s, "end": e} for s, e in seg_times],
+                        diar_holder.get("turns") or [])
+                    n_speakers = len({sp for sp in speakers if sp is not None})
+                    yield _ndjson({"type": "speakers", "assignments": speakers,
+                                   "speakers": n_speakers})
             yield _ndjson({"type": "done"})
         except Exception as exc:
             yield _ndjson({"type": "error",
                            "detail": f"{exc.__class__.__name__}: {exc}"})
         finally:
+            diar_done.wait()
             _cleanup(path)
 
     return StreamingResponse(generate(), media_type="application/x-ndjson",

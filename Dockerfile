@@ -4,12 +4,27 @@
 # только в слое-строителе и в финальный образ не попадает вовсе.
 FROM python:3.12-slim AS builder
 
+# Диаризация (разделение по голосам) выключена по умолчанию: она требует
+# torch, который на Linux из PyPI тянет CUDA-зависимости на ~3 ГБ. Для
+# сборки с диаризацией: docker compose build --build-arg WITH_DIARIZE=true
+ARG WITH_DIARIZE=false
+
 RUN apt-get update \
     && apt-get install -y --no-install-recommends build-essential \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt /tmp/requirements.txt
 RUN pip install --no-cache-dir --prefix=/install -r /tmp/requirements.txt
+
+COPY requirements-diarize.txt /tmp/requirements-diarize.txt
+# Сначала torch CPU-сборки из официального индекса PyTorch (иначе приедет
+# CUDA-вариант с PyPI), потом pyannote.audio - он найдёт уже установленный
+# torch и не потянет лишнего.
+RUN if [ "$WITH_DIARIZE" = "true" ]; then \
+        pip install --no-cache-dir --prefix=/install torch torchaudio \
+            --index-url https://download.pytorch.org/whl/cpu; \
+        pip install --no-cache-dir --prefix=/install pyannote.audio; \
+    fi
 
 # ----------Stage 2: рантайм----------
 FROM python:3.12-slim
@@ -25,7 +40,8 @@ ENV PYTHONUNBUFFERED=1 \
     HF_HOME=/models \
     WHISPER_MODEL=small \
     WHISPER_DEVICE=cpu \
-    WHISPER_COMPUTE=int8
+    WHISPER_COMPUTE=int8 \
+    WHISPER_DIARIZE=false
 
 WORKDIR /app
 
