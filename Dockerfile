@@ -18,9 +18,14 @@ RUN pip install --no-cache-dir --prefix=/install -r /tmp/requirements.txt
 
 COPY requirements-diarize.txt /tmp/requirements-diarize.txt
 # Сначала torch CPU-сборки из официального индекса PyTorch (иначе приедет
-# CUDA-вариант с PyPI), потом pyannote.audio - он найдёт уже установленный
-# torch и не потянет лишнего.
+# CUDA-вариант с PyPI), потом pyannote.audio. PYTHONPATH здесь обязателен:
+# pip видит уже установленные пакеты только через sys.path, а пакеты,
+# поставленные с --prefix=/install, туда сами не попадают - без этой строки
+# pip «не знает» про уже установленный torch и при установке pyannote.audio
+# тянет его заново с PyPI в CUDA-варианте (с nvidia-* зависимостями, это
+# ещё ~5 ГБ поверх образа).
 RUN if [ "$WITH_DIARIZE" = "true" ]; then \
+        export PYTHONPATH=/install$(python -c 'import sysconfig as sc; print(sc.get_paths()["purelib"])'); \
         pip install --no-cache-dir --prefix=/install torch torchaudio \
             --index-url https://download.pytorch.org/whl/cpu; \
         pip install --no-cache-dir --prefix=/install pyannote.audio; \
@@ -61,7 +66,8 @@ VOLUME /models
 
 # Проверка живости с учётом BASE_PATH: путь берётся из переменной окружения,
 # поэтому работает и без префикса, и с ним (BASE_PATH=/whisper -> /whisper/health).
+# Exec-форма (JSON-массив) - иначе BuildKit варнит JSONArgsRecommended.
 HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 \
-  CMD python -c "import os, urllib.request; p = os.environ.get('BASE_PATH', '').strip().rstrip('/'); p = ('/' + p) if p and not p.startswith('/') else p; urllib.request.urlopen('http://127.0.0.1:8000' + p + '/health', timeout=5)"
+  CMD ["python", "-c", "import os, urllib.request; p = os.environ.get('BASE_PATH', '').strip().rstrip('/'); p = ('/' + p) if p and not p.startswith('/') else p; urllib.request.urlopen('http://127.0.0.1:8000' + p + '/health', timeout=5)"]
 
 CMD ["python", "-m", "uvicorn", "server:app", "--host", "0.0.0.0", "--port", "8000"]
