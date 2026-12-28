@@ -17,21 +17,29 @@ COPY requirements.txt /tmp/requirements.txt
 RUN pip install --no-cache-dir --prefix=/install -r /tmp/requirements.txt
 
 COPY requirements-diarize.txt /tmp/requirements-diarize.txt
-# Сначала torch CPU-сборки из официального индекса PyTorch (иначе приедет
-# CUDA-вариант с PyPI), потом pyannote.audio. PYTHONPATH здесь обязателен:
-# pip видит уже установленные пакеты только через sys.path, а пакеты,
-# поставленные с --prefix=/install, туда сами не попадают - без этой строки
-# pip «не знает» про уже установленный torch и при установке pyannote.audio
-# тянет его заново с PyPI в CUDA-варианте (с nvidia-* зависимостями, это
-# ещё ~5 ГБ поверх образа). Путь к site-packages ищем через find, а не
-# вычисляем из sysconfig: раскладку --prefix pip считает по своей схеме,
-# и она может не совпадать с дефолтной (именно это и давало CUDA-torch).
+# Сначала torch и torchcodec CPU-сборок из официального индекса PyTorch
+# (иначе приедут CUDA-варианты с PyPI: torch с nvidia-* на ~5 ГБ, а
+# torchcodec 1.0 с PyPI слинкован с CUDA-torch и не грузится на CPU-сборке
+# torch - pyannote при каждом импорте печатает «torchcodec is not installed
+# correctly»). PYTHONPATH здесь обязателен: pip видит уже установленные
+# пакеты только через sys.path, а пакеты, поставленные с --prefix=/install,
+# туда сами не попадают - без этой строки pip «не знает» про уже установленный
+# torch и тянет его заново с PyPI в CUDA-варианте. Путь к site-packages
+# ищем через find, а не вычисляем из sysconfig: раскладку --prefix pip
+# считает по своей схеме, и она может не совпадать с дефолтной (именно это
+# и давало CUDA-torch).
 RUN if [ "$WITH_DIARIZE" = "true" ]; then \
-        pip install --no-cache-dir --prefix=/install torch torchaudio \
+        pip install --no-cache-dir --prefix=/install torch torchaudio torchcodec \
             --index-url https://download.pytorch.org/whl/cpu; \
         export PYTHONPATH="$(find /install -type d -name site-packages | head -n1)"; \
         pip install --no-cache-dir --prefix=/install pyannote.audio; \
+        # torchcodec 1.0 с PyPI слинкован с CUDA-torch и не грузится на CPU-сборке \
+        # torch (pyannote печатает «torchcodec is not installed correctly»). \
+        # Ставим CPU-сборку поверх, из индекса PyTorch. \
+        pip install --no-cache-dir --prefix=/install --force-reinstall --no-deps \
+            torchcodec --index-url https://download.pytorch.org/whl/cpu; \
         python -c "import torch; v = torch.__version__; assert 'cu' not in v, 'torch ' + v + ': приехала CUDA-сборка - образ потянет гигабайты nvidia-*'"; \
+        python -c "import torchcodec" || (echo 'torchcodec не импортируется - проверьте сборку' && exit 1); \
     fi
 
 # ----------Stage 2: рантайм----------
