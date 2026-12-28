@@ -37,11 +37,21 @@ RUN if [ "$WITH_DIARIZE" = "true" ]; then \
 # ----------Stage 2: рантайм----------
 FROM python:3.12-slim
 
+ARG WITH_DIARIZE=false
+
 # libgomp1 - OpenMP runtime: скомпилированный в stage-строителе libllama.so
 # (llama-cpp-python) слинкован с libgomp, а в slim-базе его нет - без этого
 # пакета /polish падает с "libgomp.so.1: cannot open shared object file".
+# ffmpeg нужен только с диаризацией: torchcodec (зависимость pyannote.audio)
+# на Linux требует системных shared-библиотек FFmpeg - без них его .so не
+# загружается и pyannote при каждом импорте печатает предупреждение. само
+# распознавание от него не зависит (faster-whisper декодирует через PyAV).
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends libgomp1 \
+    && if [ "$WITH_DIARIZE" = "true" ]; then \
+         apt-get install -y --no-install-recommends libgomp1 ffmpeg; \
+       else \
+         apt-get install -y --no-install-recommends libgomp1; \
+       fi \
     && rm -rf /var/lib/apt/lists/*
 
 ENV PYTHONUNBUFFERED=1 \
