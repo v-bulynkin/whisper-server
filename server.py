@@ -38,14 +38,14 @@
 (она детерминированна и не зависит от размера модели).
     WHISPER_CORRECTION     - true/false: вычитка ошибок второй LLM (по умолчанию true)
     WHISPER_PARAGRAPHS     - true/false: разбивка текста на абзацы (по умолчанию true)
-    WHISPER_POLISH_MODEL   - репозиторий Hugging Face с GGUF-моделью или путь
+    WHISPER_CORRECTION_MODEL   - репозиторий Hugging Face с GGUF-моделью или путь
                              к локальному .gguf (по умолчанию
                              unsloth/gemma-3-4b-it-GGUF)
-    WHISPER_POLISH_FILE    - имя файла GGUF в репозитории (по умолчанию
+    WHISPER_CORRECTION_FILE    - имя файла GGUF в репозитории (по умолчанию
                              gemma-3-4b-it-Q4_K_M.gguf)
-    WHISPER_POLISH_CHUNK   - максимальный размер куска текста в знаках, подаваемого
+    WHISPER_CORRECTION_CHUNK   - максимальный размер куска текста в знаках, подаваемого
                              LLM за один раз (по умолчанию 5000)
-    WHISPER_POLISH_THREADS - число потоков ЦП для llama.cpp (по умолчанию все)
+    WHISPER_CORRECTION_THREADS - число потоков ЦП для llama.cpp (по умолчанию все)
 
 Диаризация (разделение по голосам, опционально): требуется пакет
 pyannote.audio (и torch) - см. README, раздел «Диаризация».
@@ -119,13 +119,13 @@ SHORT_LINES_DEFAULT = _env_bool("WHISPER_SHORT_LINES", True)
 # Hugging Face при первом обращении к /polish.
 CORRECTION_ENABLED = _env_bool("WHISPER_CORRECTION", True)
 PARAGRAPHS_ENABLED = _env_bool("WHISPER_PARAGRAPHS", True)
-POLISH_MODEL = os.getenv("WHISPER_POLISH_MODEL", "unsloth/gemma-3-4b-it-GGUF").strip()
-POLISH_FILE = os.getenv("WHISPER_POLISH_FILE", "gemma-3-4b-it-Q4_K_M.gguf").strip()
+POLISH_MODEL = os.getenv("WHISPER_CORRECTION_MODEL", "unsloth/gemma-3-4b-it-GGUF").strip()
+POLISH_FILE = os.getenv("WHISPER_CORRECTION_FILE", "gemma-3-4b-it-Q4_K_M.gguf").strip()
 # Куски для вычитки: размер в СЛОВАХ (не знаках) - так проще прикинуть,
 # сколько текста влезает в контекст модели. Граница куска всегда по концу
-# предложения. Переопределяется через WHISPER_POLISH_CHUNK.
-POLISH_CHUNK_WORDS = max(50, int(os.getenv("WHISPER_POLISH_CHUNK", "450")))
-POLISH_THREADS = max(1, int(os.getenv("WHISPER_POLISH_THREADS", str(os.cpu_count() or 4))))
+# предложения. Переопределяется через WHISPER_CORRECTION_CHUNK.
+POLISH_CHUNK_WORDS = max(50, int(os.getenv("WHISPER_CORRECTION_CHUNK", "450")))
+POLISH_THREADS = max(1, int(os.getenv("WHISPER_CORRECTION_THREADS", str(os.cpu_count() or 4))))
 
 # Диаризация (разделение реплик по голосам) - опциональная функция:
 # требует установленных pyannote.audio и torch. По умолчанию выключена;
@@ -502,7 +502,7 @@ def _load_whisper_background(state: _DownloadState) -> None:
 
 
 def _polish_is_local() -> bool:
-    """WHISPER_POLISH_MODEL - это путь к локальному .gguf (а не репозиторий)?"""
+    """WHISPER_CORRECTION_MODEL - это путь к локальному .gguf (а не репозиторий)?"""
     return Path(POLISH_MODEL).suffix.lower() == ".gguf"
 
 
@@ -858,7 +858,7 @@ def _heuristic_paragraphs(text: str, max_chars: int = 800,
 def _resolve_gguf() -> Path:
     """Путь к файлу GGUF постобработчика: локальный путь или скачивание из HF.
 
-    Если WHISPER_POLISH_MODEL - путь к .gguf, берём его как есть; иначе
+    Если WHISPER_CORRECTION_MODEL - путь к .gguf, берём его как есть; иначе
     считаем его идентификатором репозитория Hugging Face и скачиваем в кэш
     (в Docker кэш смонтирован томом /models и переживает пересборку).
     """

@@ -52,10 +52,10 @@ uvicorn server:app --host 0.0.0.0 --port 8000
 | `WHISPER_SHORT_LINES`    | `true` / `false` - отдавать ли пословные таймстемпы для коротких субтитров | `true` |
 | `WHISPER_CORRECTION`     | `true` / `false` - вычитка ошибок второй (небольшой) моделью | `true` |
 | `WHISPER_PARAGRAPHS`     | `true` / `false` - разбивка текста на абзацы (эвристика) | `true` |
-| `WHISPER_POLISH_MODEL`   | репозиторий HF с GGUF-моделью или путь к локальному `.gguf` | `unsloth/gemma-3-4b-it-GGUF` |
-| `WHISPER_POLISH_FILE`    | имя файла GGUF в репозитории | `gemma-3-4b-it-Q4_K_M.gguf` |
-| `WHISPER_POLISH_CHUNK`   | максимальный размер куска текста (в СЛОВАХ) на один запрос к LLM | `450` |
-| `WHISPER_POLISH_THREADS` | число потоков ЦП для модели постобработки | все |
+| `WHISPER_CORRECTION_MODEL`   | репозиторий HF с GGUF-моделью или путь к локальному `.gguf` | `unsloth/gemma-3-4b-it-GGUF` |
+| `WHISPER_CORRECTION_FILE`    | имя файла GGUF в репозитории | `gemma-3-4b-it-Q4_K_M.gguf` |
+| `WHISPER_CORRECTION_CHUNK`   | максимальный размер куска текста (в СЛОВАХ) на один запрос к LLM | `450` |
+| `WHISPER_CORRECTION_THREADS` | число потоков ЦП для модели постобработки | все |
 | `WHISPER_DIARIZE`        | `true` / `false` - разделять ли запись по голосам по умолчанию (нужны доп. пакеты, см. раздел «Диаризация») | `false` |
 | `WHISPER_DIARIZE_MODEL`  | модель диаризации: репозиторий Hugging Face или путь к `.pt` | `pyannote-community/speaker-diarization-community-1` (открытая, без токена) |
 | `HF_TOKEN`         | токен Hugging Face; нужен только если хотите обойти rate limits при скачивании моделей (и обязательно для gated-моделей, напр. speaker-diarization-3.1) | пусто |
@@ -145,7 +145,7 @@ uvicorn server:app --host 0.0.0.0 --port 8000
 Какие модели обычно накапливаются в кэше: модель Whisper (репозиторий
 `Systran/faster-whisper-<размер>`) и модель вычитки (по умолчанию
 `unsloth/gemma-3-4b-it-GGUF`). Если меняли `WHISPER_MODEL` или
-`WHISPER_POLISH_MODEL`, старые версии можно удалять - они уже не нужны.
+`WHISPER_CORRECTION_MODEL`, старые версии можно удалять - они уже не нужны.
 
 ## Использование из командной строки
 
@@ -268,7 +268,7 @@ curl.exe -X POST http://localhost:8000/polish -H "Content-Type: application/json
 `{"type": "chunk", "index": i, "text": "..."}` на фрагмент, затем (если
 включены абзацы) `{"type": "final", "text": "..."}` с готовым текстом,
 в конце `{"type": "done"}`. Если вычитка моделью включена, текст режется
-на куски максимум по `WHISPER_POLISH_CHUNK` СЛОВ (по умолчанию 450); граница
+на куски максимум по `WHISPER_CORRECTION_CHUNK` СЛОВ (по умолчанию 450); граница
 куска - всегда конец предложения. Каждый кусок обрабатывается со строгим
 промптом: сохранить все слова (включая повторы и оговорки), исправить
 только явные ошибки. Абзацы добавляются эвристикой один раз уже к полному
